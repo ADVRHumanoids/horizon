@@ -13,6 +13,8 @@ include(CTest)
 
 # options
 option(HORIZON_PROFILING "enable profiling features" OFF)
+option(HORIZON_PROFILING_DETAIL
+    "also time every CasADi function call (call_*, csc_to_matrix_*); adds overhead" OFF)
 option(HORIZON_BUILD_PYTHON "Build Python bindings" ON)
 option(HORIZON_BUILD_EXAMPLES "Build standalone solver examples" ON)
 option(HORIZON_TEST_PINOCCHIO "Build optional native Pinocchio integration tests" OFF)
@@ -25,6 +27,9 @@ option(HORIZON_TEST_KYON_COLLISION "Build integration test against the Kyon URDF
 
 if(${HORIZON_PROFILING})
     add_definitions(-DHORIZON_PROFILING)
+    if(${HORIZON_PROFILING_DETAIL})
+        add_definitions(-DHORIZON_PROFILING_DETAIL)
+    endif()
 endif()
 
 find_package(Eigen3 REQUIRED)

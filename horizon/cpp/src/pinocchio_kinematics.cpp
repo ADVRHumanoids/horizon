@@ -8,6 +8,8 @@
 #include <pinocchio/algorithm/joint-configuration.hpp>
 #include <pinocchio/algorithm/kinematics-derivatives.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
+#include <pinocchio/algorithm/rnea-derivatives.hpp>
+#include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/spatial/explog.hpp>
 #include <pinocchio/spatial/skew.hpp>
 #include <stdexcept>
@@ -192,12 +194,12 @@ void PinocchioConfiguration::neutral(ilqr::VectorOutput q) const
 void PinocchioConfiguration::integrate(ilqr::Input q, ilqr::Input v,
                                        ilqr::VectorOutput out) const
 {
-    out = pinocchio::integrate(*model, q, v);
+    pinocchio::integrate(*model, q, v, out);
 }
 void PinocchioConfiguration::difference(ilqr::Input a, ilqr::Input b,
                                         ilqr::VectorOutput out) const
 {
-    out = pinocchio::difference(*model, a, b);
+    pinocchio::difference(*model, a, b, out);
 }
 void PinocchioConfiguration::retractionJacobian(ilqr::Input q,
                                                 ilqr::MatrixOutput j) const
@@ -306,8 +308,32 @@ void PinocchioConfiguration::applyDefectTransport(ilqr::Input stored,
                                          B);
         return;
     }
-    pinocchio::dIntegrateTransport(*model, predicted, -gap, A, pinocchio::ARG0);
-    pinocchio::dIntegrateTransport(*model, predicted, -gap, B, pinocchio::ARG0);
+    // The space is shared across solver threads: per-thread scratch.
+    thread_local ilqr::Vector negative_gap;
+    negative_gap = -gap;
+    pinocchio::dIntegrateTransport(*model, predicted, negative_gap, A,
+                                   pinocchio::ARG0);
+    pinocchio::dIntegrateTransport(*model, predicted, negative_gap, B,
+                                   pinocchio::ARG0);
+}
+
+// Every Pinocchio joint group (vector spaces, SO(2), SO(3), SE(2), SE(3) and
+// their products) has difference = log(stored^-1 predicted) with right
+// integration, so D_from = -J_l(gap)^-1 and the defect J_l(gap) gap = gap,
+// since ad_gap gap = 0. Same validity domain as the analytical transport.
+bool PinocchioConfiguration::analyticalDefect(ilqr::Input stored,
+                                              ilqr::Input predicted,
+                                              ilqr::Input gap,
+                                              ilqr::VectorOutput defect) const
+{
+    if (!pinocchio::isNormalized(*model, stored, 1e-10) ||
+        !pinocchio::isNormalized(*model, predicted, 1e-10) ||
+        nearRotationBranch(_rotation_blocks, gap))
+    {
+        return false;
+    }
+    defect = gap;
+    return true;
 }
 
 PinocchioStep::PinocchioStep(std::shared_ptr<const PinocchioConfiguration> s,
@@ -330,19 +356,19 @@ void PinocchioStep::evaluateImpl(ilqr::Input z, ilqr::VectorOutput out)
 {
     normalizeConfiguration(*_space->model, z.head(_space->model->nq),
                            _configuration);
-    _space->integrate(_configuration, _dt * z.tail(_space->model->nv), out);
+    _delta.noalias() = _dt * z.tail(_space->model->nv);
+    _space->integrate(_configuration, _delta, out);
 }
 void PinocchioStep::tangentOutputLinearization(ilqr::Input z,
                                                ilqr::VectorOutput value,
                                                ilqr::MatrixOutput j)
 {
     const auto &m = *_space->model;
-    ilqr::Vector delta = _dt * z.tail(m.nv);
     _A.setZero();
     _B.setZero();
     evaluateImpl(z, value);
-    pinocchio::dIntegrate(m, _configuration, delta, _A, pinocchio::ARG0);
-    pinocchio::dIntegrate(m, _configuration, delta, _B, pinocchio::ARG1);
+    pinocchio::dIntegrate(m, _configuration, _delta, _A, pinocchio::ARG0);
+    pinocchio::dIntegrate(m, _configuration, _delta, _B, pinocchio::ARG1);
     j.leftCols(m.nv) = _A;
     j.rightCols(m.nv) = _dt * _B;
 }
@@ -395,10 +421,14 @@ bool PinocchioModelWorkspace::same(const Eigen::VectorXd &cached,
 
 void PinocchioModelWorkspace::invalidate()
 {
-    _has_q = _positions = _velocity = _acceleration = _frames = _jacobians =
-        _derivatives = false;
+    _has_q = _positions = _frames = _jacobians = false;
+    _has_v = _velocity = _acceleration = _velocity_derivatives = _derivatives =
+        false;
 }
 
+// Placements, frame placements and joint Jacobians depend on q only, and
+// every Pinocchio algorithm recomputes oMi by the same products. They remain
+// valid when a later pass rewrites them for the same q.
 void PinocchioModelWorkspace::resetForConfiguration(ilqr::Input q)
 {
     if (q.size() != _model->nq || !q.allFinite())
@@ -410,9 +440,40 @@ void PinocchioModelWorkspace::resetForConfiguration(ilqr::Input q)
         normalizeConfiguration(*_model, q, _candidate_q);
         _q = _candidate_q;
         _input_q = q;
+        invalidate();
         _has_q = true;
-        _positions = _velocity = _acceleration = _frames = _jacobians =
-            _derivatives = false;
+    }
+}
+
+// Velocity-level data (data.v, ov, dVdq, dJ) is valid for _v only. Writing
+// another velocity invalidates everything derived from the previous one.
+void PinocchioModelWorkspace::setVelocity(ilqr::Input v)
+{
+    if (!same(_v, v, _has_v))
+    {
+        _v = v;
+        _has_v = true;
+        _velocity = _acceleration = _velocity_derivatives = _derivatives =
+            false;
+    }
+}
+
+void PinocchioModelWorkspace::setAcceleration(ilqr::Input a)
+{
+    if (!same(_a, a, _acceleration || _derivatives))
+    {
+        _a = a;
+        _acceleration = _derivatives = false;
+    }
+}
+
+void PinocchioModelWorkspace::checkMotion(ilqr::Input v, ilqr::Input a) const
+{
+    if (v.size() != _model->nv || a.size() != _model->nv || !v.allFinite() ||
+        !a.allFinite())
+    {
+        throw std::invalid_argument(
+            "invalid Pinocchio velocity or acceleration");
     }
 }
 
@@ -422,8 +483,8 @@ void PinocchioModelWorkspace::ensurePositions(ilqr::Input q)
     if (!_positions)
     {
         pinocchio::forwardKinematics(*_model, _data, _q);
+        ++_counters.forward_kinematics;
         _positions = true;
-        _velocity = _acceleration = _frames = _jacobians = _derivatives = false;
     }
 }
 
@@ -434,12 +495,12 @@ void PinocchioModelWorkspace::ensureVelocity(ilqr::Input q, ilqr::Input v)
     {
         throw std::invalid_argument("invalid Pinocchio velocity");
     }
-    if (!_velocity || !same(_v, v, true))
+    setVelocity(v);
+    if (!_velocity)
     {
         pinocchio::forwardKinematics(*_model, _data, _q, v);
-        _v = v;
+        ++_counters.forward_kinematics;
         _positions = _velocity = true;
-        _acceleration = _frames = _jacobians = _derivatives = false;
     }
 }
 
@@ -447,19 +508,14 @@ void PinocchioModelWorkspace::ensureAcceleration(ilqr::Input q, ilqr::Input v,
                                                  ilqr::Input a)
 {
     resetForConfiguration(q);
-    if (v.size() != _model->nv || a.size() != _model->nv || !v.allFinite() ||
-        !a.allFinite())
-    {
-        throw std::invalid_argument(
-            "invalid Pinocchio velocity or acceleration");
-    }
-    if (!_acceleration || !same(_v, v, true) || !same(_a, a, true))
+    checkMotion(v, a);
+    setVelocity(v);
+    setAcceleration(a);
+    if (!_acceleration)
     {
         pinocchio::forwardKinematics(*_model, _data, _q, v, a);
-        _v = v;
-        _a = a;
+        ++_counters.forward_kinematics;
         _positions = _velocity = _acceleration = true;
-        _frames = _jacobians = _derivatives = false;
     }
 }
 
@@ -469,6 +525,7 @@ void PinocchioModelWorkspace::ensureFramePlacements(ilqr::Input q)
     if (!_frames)
     {
         pinocchio::updateFramePlacements(*_model, _data);
+        ++_counters.frame_placements;
         _frames = true;
     }
 }
@@ -482,8 +539,8 @@ void PinocchioModelWorkspace::ensureJointJacobians(ilqr::Input q)
         // repeating forward kinematics when a prior native call used the same
         // q.
         pinocchio::computeJointJacobians(*_model, _data);
+        ++_counters.joint_jacobians;
         _jacobians = true;
-        _derivatives = false;
     }
 }
 
@@ -492,21 +549,65 @@ void PinocchioModelWorkspace::ensureKinematicsDerivatives(ilqr::Input q,
                                                           ilqr::Input a)
 {
     resetForConfiguration(q);
-    if (v.size() != _model->nv || a.size() != _model->nv || !v.allFinite() ||
-        !a.allFinite())
-    {
-        throw std::invalid_argument(
-            "invalid Pinocchio velocity or acceleration");
-    }
-    if (!_derivatives || !same(_v, v, true) || !same(_a, a, true))
+    checkMotion(v, a);
+    setVelocity(v);
+    setAcceleration(a);
+    if (!_derivatives)
     {
         pinocchio::computeForwardKinematicsDerivatives(*_model, _data, _q, v,
                                                        a);
-        _v = v;
-        _a = a;
-        _positions = _velocity = _acceleration = _derivatives = true;
-        _frames = _jacobians = false;
+        ++_counters.kinematics_derivatives;
+        _positions = _jacobians = _velocity = _acceleration =
+            _velocity_derivatives = _derivatives = true;
     }
+}
+
+void PinocchioModelWorkspace::ensureVelocityDerivatives(ilqr::Input q,
+                                                        ilqr::Input v)
+{
+    resetForConfiguration(q);
+    if (v.size() != _model->nv || !v.allFinite())
+    {
+        throw std::invalid_argument("invalid Pinocchio velocity");
+    }
+    setVelocity(v);
+    if (!_velocity_derivatives)
+    {
+        ensureKinematicsDerivatives(q, v, Eigen::VectorXd::Zero(_model->nv));
+    }
+}
+
+void PinocchioModelWorkspace::inverseDynamics(ilqr::Input q, ilqr::Input v,
+                                              ilqr::Input a,
+                                              const ForceVector &fext)
+{
+    resetForConfiguration(q);
+    checkMotion(v, a);
+    // rnea rewrites liMi (q only) and data.v, but not oMi, J, oMf or data.a.
+    setVelocity(v);
+    pinocchio::rnea(*_model, _data, _q, v, a, fext);
+    ++_counters.inverse_dynamics;
+    _velocity = _velocity || _positions;
+}
+
+void PinocchioModelWorkspace::inverseDynamicsDerivatives(
+    ilqr::Input q, ilqr::Input v, ilqr::Input a, const ForceVector &fext)
+{
+    resetForConfiguration(q);
+    checkMotion(v, a);
+    setVelocity(v);
+    setAcceleration(a);
+    _data.dtau_dq.setZero();
+    _data.dtau_dv.setZero();
+    _data.M.setZero();
+    pinocchio::computeRNEADerivatives(*_model, _data, _q, v, a, fext);
+    ++_counters.inverse_dynamics_derivatives;
+    // The forward pass fills the same placements, joint Jacobians, velocity,
+    // acceleration and velocity derivatives as the kinematic algorithms. Its
+    // dAdq includes gravity, so acceleration derivatives stay invalid.
+    _positions = _jacobians = _velocity = _acceleration =
+        _velocity_derivatives = true;
+    _derivatives = false;
 }
 
 PinocchioFrameFunction::PinocchioFrameFunction(

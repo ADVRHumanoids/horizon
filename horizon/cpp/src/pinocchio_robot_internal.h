@@ -69,8 +69,14 @@ inline pinocchio::FrameIndex frameId(const pinocchio::Model &model,
 // omit.
 inline void rotateRows(const Eigen::Matrix3d &rotation, ilqr::Matrix &matrix)
 {
-    matrix.topRows(3) = (rotation * matrix.topRows(3)).eval();
-    matrix.bottomRows(3) = (rotation * matrix.bottomRows(3)).eval();
+    // Column by column with fixed-size temporaries: no heap allocation.
+    for (Eigen::Index c = 0; c < matrix.cols(); ++c)
+    {
+        const Eigen::Vector3d top = rotation * matrix.col(c).head<3>();
+        const Eigen::Vector3d bottom = rotation * matrix.col(c).segment<3>(3);
+        matrix.col(c).head<3>() = top;
+        matrix.col(c).segment<3>(3) = bottom;
+    }
 }
 inline void frameVelocityDerivatives(const pinocchio::Model &model,
                                      pinocchio::Data &data,
@@ -91,11 +97,15 @@ inline void frameVelocityDerivatives(const pinocchio::Model &model,
     const Eigen::Matrix3d rotation = data.oMf[frame].rotation();
     const auto velocity =
         pinocchio::getFrameVelocity(model, data, frame, pinocchio::LOCAL);
-    const ilqr::Matrix angular = dv.bottomRows(3);
+    // dv is still LOCAL here; its angular rows feed the frame-motion terms.
+    const auto angular = dv.bottomRows(3);
+    const Eigen::Matrix3d linear_term =
+        rotation * pinocchio::skew(velocity.linear());
+    const Eigen::Matrix3d angular_term =
+        rotation * pinocchio::skew(velocity.angular());
     rotateRows(rotation, dq);
-    dq.topRows(3) -= rotation * pinocchio::skew(velocity.linear()) * angular;
-    dq.bottomRows(3) -=
-        rotation * pinocchio::skew(velocity.angular()) * angular;
+    dq.topRows(3).noalias() -= linear_term * angular;
+    dq.bottomRows(3).noalias() -= angular_term * angular;
     rotateRows(rotation, dv);
 }
 
@@ -210,5 +220,6 @@ struct PinocchioRobotFunction::Impl : detail::PinocchioRobotImplBase
     void jacobianKinematics(ilqr::Input z, ilqr::MatrixOutput jac);
     void evaluateDynamics(ilqr::Input z, ilqr::VectorOutput out);
     void jacobianDynamics(ilqr::Input z, ilqr::MatrixOutput jac);
+    ilqr::Matrix dq, dv, da; // jacobianKinematics scratch
 };
 } // namespace horizon::kinematics

@@ -2,6 +2,7 @@
 #define WRAPPED_FUNCTION_H
 
 #include <Eigen/Dense>
+#include <span>
 #include <Eigen/Sparse>
 #include <casadi/casadi.hpp>
 
@@ -123,7 +124,7 @@ class WrappedFunction
     {
         return _out_data.at(i);
     }
-    void call_accumulate(std::vector<Eigen::Ref<Eigen::MatrixXd>> &out);
+    void call_accumulate(std::span<Eigen::Ref<Eigen::MatrixXd>> out);
     const Eigen::MatrixXd &getOutput(int i) const;
     const Eigen::SparseMatrix<double> &getSparseOutput(int i) const;
     casadi::Function &functionRef();
@@ -161,6 +162,8 @@ class WrappedFunction
     std::vector<std::vector<casadi_int>> _rows;
     std::vector<std::vector<casadi_int>> _cols;
     std::vector<char> _out_dense;
+    // Profiling timer names, built once per function.
+    std::string _timer_call, _timer_csc, _timer_accu, _timer_csc_accu;
 
     casadi::Function _f;
 };

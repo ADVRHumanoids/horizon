@@ -543,3 +543,124 @@ TEST(FrameKinematics, RobotFunctionsShareContextAcrossMixedCalls)
     EXPECT_NE(workspace->forContext(context).get(),
               workspace->forContext(other_context).get());
 }
+
+TEST(FrameKinematics, InverseContactDynamicsSharesWorkspaceInEitherOrder)
+{
+    Robot robot;
+    const int nq = robot.model->nq, nv = robot.model->nv;
+    auto prototype = std::make_shared<PinocchioModelWorkspace>(robot.model);
+    const std::vector<ContactSpec> contacts{{"tool", 3}, {"contact", 6}};
+    Vector zd(nq + 2 * nv + 9), zv(nq + nv), torque(nv), expected_torque(nv),
+        velocity(6), expected_velocity(6);
+    Matrix jd(nv, 3 * nv + 9), expected_jd(nv, 3 * nv + 9), jv(6, 2 * nv),
+        expected_jv(6, 2 * nv);
+    zd << pin::integrate(*robot.model, robot.q, Vector::Constant(nv, .1)),
+        Vector::LinSpaced(nv, -.3, .4), Vector::LinSpaced(nv, .5, -.2),
+        Vector::LinSpaced(9, -2., 3.);
+    zv << zd.head(nq + nv);
+    // Independent references, each with a private workspace.
+    PinocchioContactDynamics reference(robot.model, robot.space, contacts,
+                                       Matrix(), true);
+    PinocchioRobotFunction reference_velocity(
+        robot.model, robot.space, RobotQuantity::FrameVelocity, "tool",
+        pin::LOCAL_WORLD_ALIGNED, false);
+    reference.valueAndTangentLinearization(zd, expected_torque, expected_jd);
+    reference_velocity.valueAndTangentLinearization(zv, expected_velocity,
+                                                    expected_jv);
+    EXPECT_LT((expected_jd - numericalTangent(reference, zd)).norm(), 1e-6);
+    for (bool dynamics_first : {true, false})
+    {
+        SCOPED_TRACE(dynamics_first ? "dynamics first" : "velocity first");
+        auto context = std::make_shared<EvaluationContext>();
+        PinocchioContactDynamics dynamics(robot.model, robot.space, contacts,
+                                          Matrix(), true, prototype);
+        PinocchioRobotFunction velocity_function(
+            robot.model, robot.space, RobotQuantity::FrameVelocity, "tool",
+            pin::LOCAL_WORLD_ALIGNED, false, prototype);
+        dynamics.setEvaluationContext(context);
+        velocity_function.setEvaluationContext(context);
+        const auto &counters = prototype->forContext(context)->counters();
+        if (dynamics_first)
+        {
+            dynamics.valueAndTangentLinearization(zd, torque, jd);
+            velocity_function.valueAndTangentLinearization(zv, velocity, jv);
+            // The velocity Jacobian reuses the RNEA-derivative kinematics.
+            EXPECT_EQ(counters.kinematics_derivatives, 0);
+            EXPECT_EQ(counters.joint_jacobians, 0);
+        }
+        else
+        {
+            velocity_function.valueAndTangentLinearization(zv, velocity, jv);
+            dynamics.valueAndTangentLinearization(zd, torque, jd);
+            EXPECT_EQ(counters.kinematics_derivatives, 1);
+        }
+        EXPECT_EQ(counters.inverse_dynamics_derivatives, 1);
+        EXPECT_EQ(counters.inverse_dynamics, 0);
+        EXPECT_EQ(counters.forward_kinematics, 1);
+        EXPECT_EQ(counters.frame_placements, 1);
+        EXPECT_LT((torque - expected_torque).norm(), 1e-12);
+        EXPECT_LT((jd - expected_jd).norm(), 1e-12);
+        EXPECT_LT((velocity - expected_velocity).norm(), 1e-12);
+        EXPECT_LT((jv - expected_jv).norm(), 1e-12);
+        // Value-only evaluation at another acceleration keeps the q-level
+        // cache, and the velocity Jacobian stays valid at the same (q, v).
+        Vector other = zd;
+        other.segment(nq + nv, nv).array() += .7;
+        dynamics.evaluate(other, torque);
+        reference.evaluate(other, expected_torque);
+        EXPECT_LT((torque - expected_torque).norm(), 1e-12);
+        velocity_function.valueAndTangentLinearization(zv, velocity, jv);
+        EXPECT_LT((jv - expected_jv).norm(), 1e-12);
+        EXPECT_EQ(counters.forward_kinematics, 1);
+        EXPECT_EQ(counters.frame_placements, 1);
+        EXPECT_EQ(counters.inverse_dynamics, 1);
+    }
+}
+
+TEST(FrameKinematics, AnalyticalDefectMatchesGenericSolve)
+{
+    auto model = std::make_shared<pin::Model>();
+    auto joint = model->addJoint(0, pin::JointModelFreeFlyer(),
+                                 pin::SE3::Identity(), "base");
+    joint = model->addJoint(joint, pin::JointModelSpherical(),
+                            pin::SE3::Random(), "ball");
+    joint = model->addJoint(joint, pin::JointModelPlanar(), pin::SE3::Random(),
+                            "planar");
+    joint = model->addJoint(joint, pin::JointModelRUBZ(), pin::SE3::Random(),
+                            "wheel");
+    model->addJoint(joint, pin::JointModelRX(), pin::SE3::Random(), "hinge");
+    auto configuration = std::make_shared<PinocchioConfiguration>(model);
+    ProductSpace space({configuration, std::make_shared<EuclideanSpace>(3)});
+    const int ns = space.stateSize(), nt = space.tangentSize();
+    std::srand(7);
+    for (double scale : {.1, .8, 1.5})
+    {
+        for (int trial = 0; trial < 5; ++trial)
+        {
+            Vector neutral(ns), from(ns), to(ns), gap(nt), defect(nt),
+                reference(nt);
+            space.neutral(neutral);
+            space.integrate(neutral, Vector::Random(nt), from);
+            space.integrate(from, scale * Vector::Random(nt), to);
+            Matrix dfrom(nt, nt), dto(nt, nt), transport(nt, nt);
+            space.linearizeDefect(from, to, gap, dfrom, dto, transport,
+                                  reference);
+            ASSERT_TRUE(space.analyticalDefect(from, to, gap, defect));
+            EXPECT_LT((defect - reference).norm(),
+                      1e-10 * (1 + reference.norm()));
+            // The analytical transport agrees with the generic one.
+            Matrix A = Matrix::Random(nt, nt), B = Matrix::Random(nt, 2),
+                   A_reference = transport * A, B_reference = transport * B;
+            space.applyDefectTransport(from, to, gap, transport, A, B);
+            EXPECT_LT((A - A_reference).norm(), 1e-10 * A_reference.norm());
+            EXPECT_LT((B - B_reference).norm(), 1e-10 * B_reference.norm());
+        }
+    }
+    // Near the rotation cut the generic certified solve is requested.
+    Vector from(ns), to(ns), gap(nt), defect(nt), step = Vector::Zero(nt);
+    space.neutral(from);
+    step(5) = std::acos(-1.) - 1e-7;
+    space.integrate(from, step, to);
+    space.difference(from, to, gap);
+    EXPECT_FALSE(space.analyticalDefect(from, to, gap, defect));
+}

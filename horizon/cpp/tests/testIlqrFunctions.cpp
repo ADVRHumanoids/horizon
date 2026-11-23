@@ -1,3 +1,4 @@
+#include "horizon/profiling.h"
 #include "ilqr/casadi_function.h"
 #include "ilqr/state_space.h"
 #include <atomic>
@@ -1478,4 +1479,22 @@ TEST(IlqrFunctions, EuclideanOnlyTermsUseLinearChartWithoutGeometry)
     expectedJac.row(0) << p * x0[2], p * x0[2], p, 0, 0, 0;
     expectedJac.row(1) << 0, 0, 0, u0[1], 0, x0[3];
     EXPECT_LT((jac - expectedJac).norm(), 1e-13);
+}
+
+TEST(IlqrFunctions, ProfilingRecordsRuntimeTimerNames)
+{
+    horizon::utils::ProfilingInfo info;
+    horizon::utils::Timer::TocCallback callback =
+        [&](const char *name, double) { info.record(name, 0.); };
+    horizon::utils::TimerName name;
+    for (int i = 0; i < 2; ++i)
+    {
+        horizon::utils::Timer timer(std::string("dyn") + "amic", callback);
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        horizon::utils::Timer timer(name.get("pre_", "fix", "_post"), callback);
+    }
+    EXPECT_EQ(info.timings.at("dynamic").size(), 2u);
+    EXPECT_EQ(info.timings.at("pre_fix_post").size(), 3u);
 }

@@ -39,6 +39,9 @@ class PinocchioConfiguration final : public ilqr::StateSpace
                               ilqr::Input gap, ilqr::MatrixInput transport,
                               ilqr::MatrixOutput A,
                               ilqr::MatrixOutput B) const override;
+    bool analyticalDefect(ilqr::Input stored, ilqr::Input predicted,
+                          ilqr::Input gap,
+                          ilqr::VectorOutput defect) const override;
     std::shared_ptr<const pinocchio::Model> model;
 
   private:
@@ -60,7 +63,7 @@ class PinocchioStep final : public ilqr::TangentDynamics
     std::shared_ptr<const PinocchioConfiguration> _space;
     double _dt;
     ilqr::Matrix _A, _B;
-    ilqr::Vector _configuration;
+    ilqr::Vector _configuration, _delta;
 };
 
 /** Node-local cached Pinocchio Data. Pass the same prototype to native
@@ -95,7 +98,29 @@ class PinocchioModelWorkspace
     void ensureJointJacobians(ilqr::Input q);
     void ensureKinematicsDerivatives(ilqr::Input q, ilqr::Input v,
                                      ilqr::Input a);
+    /** Joint Jacobians, ov, dVdq and dJ at (q, v), for velocity derivatives.
+     * Filled by either kinematics or RNEA derivatives at the same (q, v). */
+    void ensureVelocityDerivatives(ilqr::Input q, ilqr::Input v);
+    using ForceVector = pinocchio::container::aligned_vector<pinocchio::Force>;
+    /** data().tau = rnea(q, v, a, fext), with joint-local external forces. */
+    void inverseDynamics(ilqr::Input q, ilqr::Input v, ilqr::Input a,
+                         const ForceVector &fext);
+    /** computeRNEADerivatives(q, v, a, fext): data().tau, dtau_dq, dtau_dv
+     * and the upper triangle of M. Placements, joint Jacobians and
+     * velocity-level kinematics remain cached for other functions. */
+    void inverseDynamicsDerivatives(ilqr::Input q, ilqr::Input v,
+                                    ilqr::Input a, const ForceVector &fext);
     void invalidate();
+    struct Counters
+    {
+        int forward_kinematics = 0, frame_placements = 0, joint_jacobians = 0,
+            kinematics_derivatives = 0, inverse_dynamics = 0,
+            inverse_dynamics_derivatives = 0;
+    };
+    const Counters &counters() const
+    {
+        return _counters;
+    }
 
   private:
     PinocchioModelWorkspace(std::shared_ptr<const pinocchio::Model> model,
@@ -103,12 +128,20 @@ class PinocchioModelWorkspace
     bool same(const Eigen::VectorXd &cached, ilqr::Input value,
               bool valid) const;
     void resetForConfiguration(ilqr::Input q);
+    void setVelocity(ilqr::Input v);
+    void setAcceleration(ilqr::Input a);
+    void checkMotion(ilqr::Input v, ilqr::Input a) const;
     std::shared_ptr<const pinocchio::Model> _model;
     std::shared_ptr<const int> _identity;
     pinocchio::Data _data;
     Eigen::VectorXd _q, _input_q, _candidate_q, _v, _a;
-    bool _has_q = false, _positions = false, _velocity = false,
-         _acceleration = false, _frames = false, _jacobians = false,
+    Counters _counters;
+    // q-level: placements, frame placements, joint Jacobians. v-level (for
+    // _v): velocity, velocity derivatives. a-level (for _a): acceleration and
+    // full kinematics derivatives.
+    bool _has_q = false, _positions = false, _frames = false,
+         _jacobians = false, _has_v = false, _velocity = false,
+         _acceleration = false, _velocity_derivatives = false,
          _derivatives = false;
 };
 

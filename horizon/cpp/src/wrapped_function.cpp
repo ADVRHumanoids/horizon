@@ -1,4 +1,5 @@
 #include "horizon/wrapped_function.h"
+#include "horizon/finite.h"
 #include "horizon/profiling.h"
 #include "ilqr/function.h"
 
@@ -46,6 +47,12 @@ WrappedFunction &WrappedFunction::operator=(casadi::Function f)
     {
         return *this;
     }
+
+    // Per-call timers: enabled by HORIZON_PROFILING_DETAIL only.
+    _timer_call = "call_" + _f.name() + "_inner";
+    _timer_csc = "csc_to_matrix_" + _f.name() + "_inner";
+    _timer_accu = "call_accumulate_" + _f.name() + "_inner";
+    _timer_csc_accu = "csc_to_matrix_accu_" + _f.name() + "_inner";
 
     // resize work vectors
     _iw.assign(_f.sz_iw(), 0);
@@ -109,7 +116,7 @@ void WrappedFunction::setInput(int i, Eigen::Ref<const Eigen::VectorXd> xi)
         throw std::invalid_argument(_f.name() + ": input size mismatch");
     }
 
-    if (xi.hasNaN() || !xi.allFinite())
+    if (!horizon::allFinite(xi))
     {
         std::ostringstream oss;
         oss << _f.name() << " input " << i << " contains invalid values: \n"
@@ -125,8 +132,8 @@ void WrappedFunction::callRaw()
     FunctionMemory mem(_f);
 
     {
-#ifdef HORIZON_PROFILING
-        horizon::utils::Timer tm("call_" + _f.name() + "_inner", on_timer_toc);
+#ifdef HORIZON_PROFILING_DETAIL
+        horizon::utils::Timer tm(_timer_call.c_str(), on_timer_toc);
 #endif
 
         // call function (allocation-free)
@@ -143,8 +150,8 @@ void WrappedFunction::call(bool sparse)
 {
     callRaw();
 
-#ifdef HORIZON_PROFILING
-    horizon::utils::Timer tm("csc_to_matrix_" + _f.name() + "_inner",
+#ifdef HORIZON_PROFILING_DETAIL
+    horizon::utils::Timer tm(_timer_csc.c_str(),
                              on_timer_toc);
 #endif
 
@@ -162,7 +169,7 @@ void WrappedFunction::call(bool sparse)
             csc_to_matrix(_f.sparsity_out(i), _rows[i], _cols[i], _out_data[i],
                           _out_matrix[i]);
 
-            if (_out_matrix[i].hasNaN() || !_out_matrix[i].allFinite())
+            if (!horizon::allFinite(_out_matrix[i]))
             {
                 std::ostringstream oss;
                 oss << _f.name() << " output " << i
@@ -181,15 +188,15 @@ void WrappedFunction::call(bool sparse)
 }
 
 void WrappedFunction::call_accumulate(
-    std::vector<Eigen::Ref<Eigen::MatrixXd>> &out)
+    std::span<Eigen::Ref<Eigen::MatrixXd>> out)
 {
     // call function (allocation-free)
     FunctionMemory mem(_f);
 
     {
 
-#ifdef HORIZON_PROFILING
-        horizon::utils::Timer tm("call_accumulate_" + _f.name() + "_inner",
+#ifdef HORIZON_PROFILING_DETAIL
+        horizon::utils::Timer tm(_timer_accu.c_str(),
                                  on_timer_toc);
 #endif
 
@@ -200,8 +207,8 @@ void WrappedFunction::call_accumulate(
         }
     }
 
-#ifdef HORIZON_PROFILING
-    horizon::utils::Timer tm("csc_to_matrix_accu_" + _f.name() + "_inner",
+#ifdef HORIZON_PROFILING_DETAIL
+    horizon::utils::Timer tm(_timer_csc_accu.c_str(),
                              on_timer_toc);
 #endif
 
@@ -227,7 +234,7 @@ void WrappedFunction::call_accumulate(
 
 const Eigen::MatrixXd &WrappedFunction::getOutput(int i) const
 {
-    if (_out_matrix[i].hasNaN() || !_out_matrix[i].allFinite())
+    if (!horizon::allFinite(_out_matrix[i]))
     {
         std::cout << "invalid value in output of " << _f.name() << "\n";
         std::cout << "output #" << i << ": \n"

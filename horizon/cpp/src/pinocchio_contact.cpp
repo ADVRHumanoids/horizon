@@ -76,6 +76,11 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
     ilqr::Matrix actuation, J, K;
     ilqr::Vector gamma, solution;
     Eigen::FullPivLU<ilqr::Matrix> factor;
+    // Inverse-mode workspaces, reused across calls.
+    PinocchioModelWorkspace::ForceVector fext;
+    std::vector<Eigen::Matrix3d> rotations;
+    ilqr::Matrix frame_jacobian;
+    Eigen::Matrix<double, 3, Eigen::Dynamic> skew_jacobian;
     bool inverse;
     int nc;
     Impl(std::shared_ptr<const pinocchio::Model> model,
@@ -104,6 +109,9 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
         {
             frames.push_back(detail::frameId(this->model, contact.frame));
         }
+        fext.assign(this->model.njoints, pinocchio::Force::Zero());
+        rotations.resize(this->contacts.size());
+        frame_jacobian.setZero(6, this->model.nv);
         J.resize(nc, this->model.nv);
         gamma.resize(nc);
         K.resize(this->model.nv + nc, this->model.nv + nc);
@@ -129,6 +137,86 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
             const int n = contacts[i].dimension;
             J.middleRows(offset, n) = frame_jac.topRows(n);
             gamma.segment(offset, n) = acceleration.head(n);
+            offset += n;
+        }
+    }
+    // Contact forces (world-aligned, at the contact frames) as joint-local
+    // external forces, so that rnea(q, v, a, fext) = rnea(q, v, a) - J^T f.
+    void externalForces(ilqr::Input force)
+    {
+        workspace->ensureFramePlacements(q);
+        for (auto &f : fext)
+        {
+            f.setZero();
+        }
+        int offset = 0;
+        for (std::size_t i = 0; i < contacts.size(); ++i)
+        {
+            const auto &frame = model.frames[frames[i]];
+            rotations[i] = data().oMf[frames[i]].rotation();
+            const Eigen::Vector3d linear =
+                rotations[i].transpose() * force.segment<3>(offset);
+            const Eigen::Vector3d angular = contacts[i].dimension == 6
+                ? Eigen::Vector3d(rotations[i].transpose() *
+                                  force.segment<3>(offset + 3))
+                : Eigen::Vector3d::Zero();
+            fext[frame.parent] +=
+                frame.placement.act(pinocchio::Force(linear, angular));
+            offset += contacts[i].dimension;
+        }
+    }
+    // One RNEA-derivatives pass gives the value, dtau/d(q, v), M and the
+    // joint Jacobians; the contact terms are read from the cached kinematics.
+    void inverseLinearization(ilqr::Input z, ilqr::VectorOutput *value,
+                              ilqr::MatrixOutput jac)
+    {
+        const int nv = model.nv;
+        const auto v = z.segment(model.nq, nv), a = z.segment(model.nq + nv, nv),
+                   force = z.tail(nc);
+        externalForces(force);
+        workspace->inverseDynamicsDerivatives(q, v, a, fext);
+        auto &d = data();
+        if (value)
+        {
+            *value = d.tau;
+        }
+        detail::symmetric(d.M);
+        jac.leftCols(nv) = d.dtau_dq;
+        jac.middleCols(nv, nv) = d.dtau_dv;
+        jac.middleCols(2 * nv, nv) = d.M;
+        int offset = 0;
+        for (std::size_t i = 0; i < contacts.size(); ++i)
+        {
+            const int n = contacts[i].dimension;
+            frame_jacobian.setZero();
+            pinocchio::getFrameJacobian(model, d, frames[i], pinocchio::LOCAL,
+                                        frame_jacobian);
+            const auto &R = rotations[i];
+            const Eigen::Vector3d linear =
+                R.transpose() * force.segment<3>(offset);
+            // d(J^T f)/dq for a force fixed in the world-aligned frame.
+            Eigen::Matrix3d torque_skew = pinocchio::skew(linear);
+            skew_jacobian.noalias() = torque_skew * frame_jacobian.bottomRows<3>();
+            jac.leftCols(nv).noalias() -=
+                frame_jacobian.topRows<3>().transpose() * skew_jacobian;
+            if (n == 6)
+            {
+                const Eigen::Vector3d angular =
+                    R.transpose() * force.segment<3>(offset + 3);
+                torque_skew = pinocchio::skew(angular);
+                skew_jacobian.noalias() =
+                    torque_skew * frame_jacobian.bottomRows<3>();
+                jac.leftCols(nv).noalias() -=
+                    frame_jacobian.bottomRows<3>().transpose() * skew_jacobian;
+            }
+            // -J^T in LOCAL_WORLD_ALIGNED: rotate the local rows.
+            jac.block(0, 3 * nv + offset, nv, 3).noalias() =
+                -frame_jacobian.topRows<3>().transpose() * R.transpose();
+            if (n == 6)
+            {
+                jac.block(0, 3 * nv + offset + 3, nv, 3).noalias() =
+                    -frame_jacobian.bottomRows<3>().transpose() * R.transpose();
+            }
             offset += n;
         }
     }
@@ -195,17 +283,17 @@ void PinocchioContactDynamics::evaluateImpl(ilqr::Input z,
 {
     auto &w = *_impl;
     w.prepare(z);
-    w.workspace->invalidate();
     const auto v = z.segment(w.model.nq, w.model.nv);
     if (w.inverse)
     {
-        w.constraints(v);
-        out = pinocchio::rnea(w.model, w.data(), w.q, v,
-                              z.segment(w.model.nq + w.model.nv, w.model.nv)) -
-            w.J.transpose() * z.tail(w.nc);
+        w.externalForces(z.tail(w.nc));
+        w.workspace->inverseDynamics(
+            w.q, v, z.segment(w.model.nq + w.model.nv, w.model.nv), w.fext);
+        out = w.data().tau;
     }
     else
     {
+        w.workspace->invalidate();
         w.solve(v, z.tail(w.actuation.cols()));
         out = w.solution;
     }
@@ -215,22 +303,25 @@ void PinocchioContactDynamics::tangentJacobian(ilqr::Input z,
 {
     auto &w = *_impl;
     w.prepare(z);
-    w.workspace->invalidate();
-    const auto v = z.segment(w.model.nq, w.model.nv);
     if (w.inverse)
     {
-        w.constraints(v);
+        w.inverseLinearization(z, nullptr, jac);
+        return;
     }
-    else
-    {
-        w.solve(v, z.tail(w.actuation.cols()));
-    }
+    w.workspace->invalidate();
+    w.solve(z.segment(w.model.nq, w.model.nv), z.tail(w.actuation.cols()));
     linearizeFromNominal(z, jac);
 }
 void PinocchioContactDynamics::valueAndTangentJacobian(ilqr::Input z,
                                                        ilqr::VectorOutput value,
                                                        ilqr::MatrixOutput jac)
 {
+    if (_impl->inverse)
+    {
+        _impl->prepare(z);
+        _impl->inverseLinearization(z, &value, jac);
+        return;
+    }
     // evaluateImpl prepares and factors exactly one nominal system. The
     // derivative below reuses its solution and factorization within this call.
     evaluateImpl(z, value);
@@ -239,20 +330,11 @@ void PinocchioContactDynamics::valueAndTangentJacobian(ilqr::Input z,
 void PinocchioContactDynamics::linearizeFromNominal(ilqr::Input z,
                                                     ilqr::MatrixOutput jac)
 {
+    // Forward (KKT) mode only; inverse mode uses Impl::inverseLinearization.
     auto &w = *_impl;
     const int nv = w.model.nv;
     const ilqr::Vector v = z.segment(w.model.nq, nv);
-    ilqr::Vector a(nv), force(w.nc);
-    if (w.inverse)
-    {
-        a = z.segment(w.model.nq + nv, nv);
-        force = z.tail(w.nc);
-    }
-    else
-    {
-        a = w.solution.head(nv);
-        force = w.solution.tail(w.nc);
-    }
+    const ilqr::Vector a = w.solution.head(nv), force = w.solution.tail(w.nc);
     pinocchio::container::aligned_vector<pinocchio::Force> external_forces(
         w.model.njoints, pinocchio::Force::Zero());
     ilqr::Matrix correction = ilqr::Matrix::Zero(nv, nv);
@@ -293,14 +375,6 @@ void PinocchioContactDynamics::linearizeFromNominal(ilqr::Input z,
     detail::symmetric(M);
     torque_q += correction;
     jac.setZero();
-    if (w.inverse)
-    {
-        jac.leftCols(nv) = torque_q;
-        jac.middleCols(nv, nv) = torque_v;
-        jac.middleCols(2 * nv, nv) = M;
-        jac.rightCols(w.nc) = -w.J.transpose();
-        return;
-    }
     ilqr::Matrix rhs =
         ilqr::Matrix::Zero(nv + w.nc, 2 * nv + w.actuation.cols());
     rhs.topLeftCorner(nv, nv) = -torque_q;

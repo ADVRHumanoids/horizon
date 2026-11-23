@@ -1,3 +1,4 @@
+#include <array>
 #include "horizon/codegen_function.h"
 #include "ilqr/casadi_function.h"
 #include "ilqr/ilqr_impl.h"
@@ -1145,7 +1146,7 @@ bool IterativeLQR::solve(int max_iter)
     on_timer_toc = [this](const char *name, double usec)
     {
         std::lock_guard<std::mutex> lock(_prof_mutex);
-        _prof_info.timings[name].push_back(usec);
+        _prof_info.record(name, usec);
     };
     struct ResetTimer
     {
@@ -1400,7 +1401,7 @@ void IterativeLQR::linearize_quadratize_thread_main(int istart, int iend)
     on_timer_toc = [this](const char *name, double usec)
     {
         std::lock_guard<std::mutex> lock(_prof_mutex);
-        _prof_info.timings[name].push_back(usec);
+        _prof_info.record(name, usec);
     };
     int generation = 0;
     while (true)
@@ -1699,6 +1700,17 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
             space->retractionJacobian(x, Rx);
         }
     }
+    if (tangent_output)
+    {
+        // Closed-form defect and transport: no difference Jacobians or solves.
+        space->difference(xnext, prediction, gap);
+        if (space->analyticalDefect(xnext, prediction, gap, d))
+        {
+            space->applyDefectTransport(xnext, prediction, gap, transport,
+                                        localA, localB);
+            return;
+        }
+    }
     space->linearizeDefect(xnext, prediction, gap, Dfrom, Dto, transport, d);
     if (tangent_output)
     {
@@ -1957,8 +1969,9 @@ void IterativeLQR::IntermediateCostEntity::quadratize(VecConstRef x,
                                                       Eigen::MatrixXd &P)
 {
 #ifdef HORIZON_PROFILING
-    horizon::utils::Timer tm("quadratize_" + l.function().name() + "_inner",
-                             on_timer_toc);
+    horizon::utils::Timer tm(
+        _timer_name.get("quadratize_", l.function().name(), "_inner"),
+        on_timer_toc);
 #endif
 
     // compute cost gradient
@@ -1972,7 +1985,7 @@ void IterativeLQR::IntermediateCostEntity::quadratize(VecConstRef x,
     ddl.setInput(1, u);
     set_param_inputs(param, k, ddl);
 
-    std::vector<Eigen::Ref<Eigen::MatrixXd>> out = {Q, R, P};
+    std::array<Eigen::Ref<Eigen::MatrixXd>, 3> out = {Q, R, P};
     ddl.call_accumulate(out);
 }
 
@@ -1991,8 +2004,8 @@ bool IterativeLQR::IntermediateCostEntity::quadratizeLocal(
     _localCost.setZero(1, 1);
     Eigen::Map<Eigen::MatrixXd> qm(q.data(), q.size(), 1),
         rm(r.data(), r.size(), 1);
-    std::vector<Eigen::Ref<Eigen::MatrixXd>> out = {_localCost, qm, rm,
-                                                    Q,          R,  P};
+    std::array<Eigen::Ref<Eigen::MatrixXd>, 6> out = {_localCost, qm, rm,
+                                                      Q,          R,  P};
     local.call_accumulate(out);
     _cost_eval = _localCost(0, 0);
     return true;
@@ -2078,8 +2091,9 @@ void IterativeLQR::IntermediateResidualEntity::quadratize(VecConstRef x,
                                                           Eigen::MatrixXd &P)
 {
 #ifdef HORIZON_PROFILING
-    horizon::utils::Timer tm("quadratize_" + res.function().name() + "_inner",
-                             on_timer_toc);
+    horizon::utils::Timer tm(
+        _timer_name.get("quadratize_", res.function().name(), "_inner"),
+        on_timer_toc);
 #endif
 
     evaluate(x, u, k);
@@ -2469,8 +2483,9 @@ void IterativeLQR::ConstraintEntity::linearize(VecConstRef x, VecConstRef u,
     }
 
 #ifdef HORIZON_PROFILING
-    horizon::utils::Timer tm("linearize_" + f.function().name() + "_inner",
-                             on_timer_toc);
+    horizon::utils::Timer tm(
+        _timer_name.get("linearize_", f.function().name(), "_inner"),
+        on_timer_toc);
 #endif
 
     // compute constraint value

@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace horizon
@@ -34,9 +35,39 @@ struct Timer
     TocCallback &_on_toc;
 };
 
+/** Timer name built on first use; hot paths then pass a stable C string
+ * instead of concatenating a std::string on every call. */
+struct TimerName
+{
+    const char *get(std::string_view prefix, std::string_view name,
+                    std::string_view suffix = {})
+    {
+        if (_value.empty())
+        {
+            _value.reserve(prefix.size() + name.size() + suffix.size());
+            _value.append(prefix).append(name).append(suffix);
+        }
+        return _value.c_str();
+    }
+
+  private:
+    std::string _value;
+};
+
 struct ProfilingInfo
 {
-    std::map<std::string, std::vector<double>> timings;
+    // Transparent comparator: lookups by C string build no std::string.
+    std::map<std::string, std::vector<double>, std::less<>> timings;
+
+    void record(const char *name, double usec)
+    {
+        auto it = timings.find(std::string_view(name));
+        if (it == timings.end())
+        {
+            it = timings.emplace(name, std::vector<double>()).first;
+        }
+        it->second.push_back(usec);
+    }
 };
 
 } // namespace utils

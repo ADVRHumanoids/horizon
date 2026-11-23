@@ -1,4 +1,5 @@
 #include "ilqr/casadi_function.h"
+#include "horizon/finite.h"
 #include "ilqr/state_space.h"
 #include <cmath>
 #include <stdexcept>
@@ -277,7 +278,7 @@ CasadiFunction::valueAndJacobianNonzeros(Input x, VectorOutput value)
     {
         value(_valueRows[k]) = v[k];
     }
-    bool finite = value.allFinite();
+    bool finite = horizon::allFinite(value);
     for (double entry : j)
     {
         finite = finite && std::isfinite(entry);

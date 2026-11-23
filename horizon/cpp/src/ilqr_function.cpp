@@ -1,4 +1,5 @@
 #include "ilqr/compatibility_diagnostics.h"
+#include "horizon/finite.h"
 #include "ilqr/function.h"
 #include "ilqr/state_space.h"
 #include <cstring>
@@ -27,9 +28,9 @@ void Function::evaluate(Input x, VectorOutput value)
 {
     require(x.size() == inputSize() && value.size() == outputSize(),
             "function evaluation size mismatch");
-    require(x.allFinite(), "function input is not finite");
+    require(horizon::allFinite(x), "function input is not finite");
     evaluateImpl(x, value);
-    if (!value.allFinite())
+    if (!horizon::allFinite(value))
     {
         throw EvaluationError("function value is not finite");
     }
@@ -40,9 +41,9 @@ void Function::jacobian(Input x, MatrixOutput jac)
     require(x.size() == inputSize() && jac.rows() == outputSize() &&
                 jac.cols() == inputSize(),
             "function Jacobian size mismatch");
-    require(x.allFinite(), "function input is not finite");
+    require(horizon::allFinite(x), "function input is not finite");
     jacobianImpl(x, jac);
-    if (!jac.allFinite())
+    if (!horizon::allFinite(jac))
     {
         throw EvaluationError("function Jacobian is not finite");
     }
@@ -56,10 +57,10 @@ void Function::valueAndJacobianProduct(Input x, MatrixInput directions,
                 product.rows() == outputSize() &&
                 product.cols() == directions.cols(),
             "function directional Jacobian size mismatch");
-    require(x.allFinite() && directions.allFinite(),
+    require(horizon::allFinite(x) && horizon::allFinite(directions),
             "function directional input is not finite");
     valueAndJacobianProductImpl(x, directions, value, product);
-    if (!value.allFinite() || !product.allFinite())
+    if (!horizon::allFinite(value) || !horizon::allFinite(product))
     {
         throw EvaluationError(
             "function directional linearization is not finite");
@@ -71,7 +72,7 @@ void Function::valueAndJacobianProductImpl(Input x, MatrixInput directions,
 {
     _productJacobian.resize(outputSize(), inputSize());
     valueAndJacobianImpl(x, value, _productJacobian);
-    if (!_productJacobian.allFinite())
+    if (!horizon::allFinite(_productJacobian))
     {
         throw EvaluationError("function Jacobian is not finite");
     }
@@ -191,7 +192,7 @@ class CachedFunction final : public Function,
     {
         if (!_tangent || x.size() != inputSize() ||
             value.size() != outputSize() || jac.rows() != outputSize() ||
-            jac.cols() != _jac.cols() || !x.allFinite())
+            jac.cols() != _jac.cols() || !horizon::allFinite(x))
         {
             throw std::invalid_argument(
                 "cached tangent linearization mismatch");
@@ -363,14 +364,14 @@ void Function::weightedHessian(Input x, Input weights, MatrixOutput hess)
     require(x.size() == inputSize() && weights.size() == outputSize() &&
                 hess.rows() == inputSize() && hess.cols() == inputSize(),
             "function Hessian size mismatch");
-    require(x.allFinite() && weights.allFinite(),
+    require(horizon::allFinite(x) && horizon::allFinite(weights),
             "function Hessian input is not finite");
     if (!hasHessian())
     {
         throw std::logic_error("function has no exact Hessian");
     }
     weightedHessianImpl(x, weights, hess);
-    if (!hess.allFinite())
+    if (!horizon::allFinite(hess))
     {
         throw EvaluationError("function Hessian is not finite");
     }
@@ -381,9 +382,9 @@ void Function::valueAndJacobian(Input x, VectorOutput value, MatrixOutput jac)
     require(x.size() == inputSize() && value.size() == outputSize() &&
                 jac.rows() == outputSize() && jac.cols() == inputSize(),
             "function linearization size mismatch");
-    require(x.allFinite(), "function input is not finite");
+    require(horizon::allFinite(x), "function input is not finite");
     valueAndJacobianImpl(x, value, jac);
-    if (!value.allFinite() || !jac.allFinite())
+    if (!horizon::allFinite(value) || !horizon::allFinite(jac))
     {
         throw EvaluationError("function linearization is not finite");
     }

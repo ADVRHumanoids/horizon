@@ -1,4 +1,5 @@
 #include "ilqr/compatibility_diagnostics.h"
+#include "horizon/finite.h"
 #include "ilqr/state_space.h"
 #include <Eigen/Cholesky>
 #include <Eigen/Geometry>
@@ -120,6 +121,34 @@ void StateSpace::applyDefectTransport(Input, Input, Input,
 {
     A = (transport * A).eval();
     B = (transport * B).eval();
+}
+bool StateSpace::analyticalDefect(Input, Input, Input, VectorOutput) const
+{
+    return false;
+}
+bool EuclideanSpace::analyticalDefect(Input, Input, Input gap,
+                                      VectorOutput defect) const
+{
+    defect = gap;
+    return true;
+}
+bool ProductSpace::analyticalDefect(Input stored, Input predicted, Input gap,
+                                    VectorOutput defect) const
+{
+    int ns = 0, nt = 0;
+    for (const auto &space : _spaces)
+    {
+        const int s = space->stateSize(), t = space->tangentSize();
+        if (!space->analyticalDefect(stored.segment(ns, s),
+                                     predicted.segment(ns, s),
+                                     gap.segment(nt, t), defect.segment(nt, t)))
+        {
+            return false;
+        }
+        ns += s;
+        nt += t;
+    }
+    return true;
 }
 bool EuclideanSpace::defectTransport(Input, Input, Input,
                                      MatrixOutput transport) const
@@ -320,7 +349,7 @@ CallbackStateSpace::CallbackStateSpace(Vector neutral, int nt, Binary plus,
       _minus(std::move(minus)), _jac(std::move(jac)), _hess(std::move(hess)),
       _diff_jac(std::move(diff_jac))
 {
-    if (_neutral.size() == 0 || !_neutral.allFinite() || nt <= 0 ||
+    if (_neutral.size() == 0 || !horizon::allFinite(_neutral) || nt <= 0 ||
         nt > _neutral.size() || !_plus || !_minus)
     {
         throw std::invalid_argument("invalid custom state space");
@@ -592,12 +621,12 @@ void TangentFunction::valueAndTangentLinearization(Input x, VectorOutput value,
     {
         throw std::invalid_argument("tangent linearization size mismatch");
     }
-    if (!x.allFinite())
+    if (!horizon::allFinite(x))
     {
         throw std::invalid_argument("tangent input is not finite");
     }
     valueAndTangentJacobian(x, value, jac);
-    if (!value.allFinite() || !jac.allFinite())
+    if (!horizon::allFinite(value) || !horizon::allFinite(jac))
     {
         throw EvaluationError("tangent linearization is not finite");
     }
@@ -607,8 +636,8 @@ void TangentFunction::weightedTangentHessian(Input x, Input weights,
 {
     const int nt = _space->tangentSize();
     if (x.size() != inputSize() || weights.size() != outputSize() ||
-        hess.rows() != nt || hess.cols() != nt || !x.allFinite() ||
-        !weights.allFinite())
+        hess.rows() != nt || hess.cols() != nt || !horizon::allFinite(x) ||
+        !horizon::allFinite(weights))
     {
         throw std::invalid_argument("tangent Hessian size or input mismatch");
     }
@@ -617,7 +646,7 @@ void TangentFunction::weightedTangentHessian(Input x, Input weights,
         throw std::logic_error("native tangent function has no exact Hessian");
     }
     tangentWeightedHessian(x, weights, hess);
-    if (!hess.allFinite())
+    if (!horizon::allFinite(hess))
     {
         throw EvaluationError("tangent Hessian is not finite");
     }
@@ -677,12 +706,12 @@ void TangentDynamics::valueAndTangentOutputLinearization(Input input,
         throw std::invalid_argument(
             "tangent dynamics linearization size mismatch");
     }
-    if (!input.allFinite())
+    if (!horizon::allFinite(input))
     {
         throw std::invalid_argument("tangent dynamics input is not finite");
     }
     tangentOutputLinearization(input, value, jacobian);
-    if (!value.allFinite() || !jacobian.allFinite())
+    if (!horizon::allFinite(value) || !horizon::allFinite(jacobian))
     {
         throw EvaluationError("tangent dynamics linearization is not finite");
     }
@@ -715,7 +744,7 @@ Eigen::Matrix3d skew(const Eigen::Vector3d &v)
 }
 Eigen::Quaterniond quaternion(Input q)
 {
-    if (q.size() != 4 || !q.allFinite() || std::abs(q.squaredNorm() - 1) > 1e-8)
+    if (q.size() != 4 || !horizon::allFinite(q) || std::abs(q.squaredNorm() - 1) > 1e-8)
     {
         throw std::invalid_argument(
             "SO(3) state must be a unit quaternion [x,y,z,w]");
@@ -787,7 +816,7 @@ void QuaternionSpace::neutral(VectorOutput x) const
 void QuaternionSpace::integrate(Input x, Input dx, VectorOutput out) const
 {
     const auto q = quaternion(x);
-    if (dx.size() != 3 || !dx.allFinite())
+    if (dx.size() != 3 || !horizon::allFinite(dx))
     {
         throw std::invalid_argument("SO(3) tangent size must be 3");
     }

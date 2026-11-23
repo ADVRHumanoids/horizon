@@ -713,7 +713,9 @@ during OpenMP initialization.
 
 `benchmarkKyonTrajectory` is built with `HORIZON_TEST_KYON_COLLISION=ON`.
 Enable `HORIZON_PROFILING=ON` and use a Release build to collect solver phase
-timings. It solves a two-second configuration trajectory using generalized
+timings. Add `HORIZON_PROFILING_DETAIL=ON` to also time every CasADi function
+call (`call_*`, `call_accumulate_*`, `csc_to_matrix_*`); those timers run
+several times per node and add measurable overhead. It solves a two-second configuration trajectory using generalized
 velocity controls and Pinocchio integration. Four `contact_*` frame positions
 are equality constraints at every shooting node; `dagana_1_base` has a terminal
 position target offset by (0.06, 0.04, 0.02) metres from its initial position.

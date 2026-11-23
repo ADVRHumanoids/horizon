@@ -97,6 +97,7 @@ struct IterativeLQR::ConstraintEntity
 
     std::shared_ptr<FunctionWorkspace> native;
     std::string name;
+    utils::TimerName _timer_name, _local_timer_name;
     Eigen::MatrixXd nativeC, nativeD;
     std::map<int, Eigen::VectorXd> targets;
     std::string getName() const
@@ -195,6 +196,8 @@ struct IterativeLQR::CostEntityBase
 
     // indices
     std::vector<int> indices;
+
+    utils::TimerName _timer_name, _derivative_timer_name;
 
     /* Quadratized cost */
     virtual VecConstRef q() const

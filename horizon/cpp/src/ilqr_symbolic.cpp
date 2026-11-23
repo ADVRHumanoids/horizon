@@ -1,4 +1,5 @@
 #include "ilqr/casadi_function.h"
+#include "horizon/finite.h"
 #include "ilqr/state_space.h"
 #include <array>
 #include <atomic>
@@ -388,7 +389,7 @@ class GraphFunction final : public Function,
     {
         if (retraction.rows() != state_space.stateSize() ||
             retraction.cols() != state_space.tangentSize() ||
-            !retraction.allFinite())
+            !horizon::allFinite(retraction))
         {
             throw std::invalid_argument("graph stage retraction mismatch");
         }
@@ -407,12 +408,12 @@ class GraphFunction final : public Function,
         if (control_size < 0 || input.size() != inputSize() ||
             input.size() < ns + control_size || value.size() != outputSize() ||
             jac.rows() != outputSize() || jac.cols() != nt + control_size ||
-            !input.allFinite())
+            !horizon::allFinite(input))
         {
             throw std::invalid_argument("graph stage linearization mismatch");
         }
         forwardStage(input, geometry, nt + control_size, value, jac);
-        if (!value.allFinite() || !jac.allFinite())
+        if (!horizon::allFinite(value) || !horizon::allFinite(jac))
         {
             throw EvaluationError("graph stage linearization is not finite");
         }
@@ -438,12 +439,12 @@ class GraphFunction final : public Function,
         if (controls < 0 || input.size() != inputSize() ||
             input.size() < ns + controls || value.size() != ns ||
             jac.rows() != nt || jac.cols() != nt + controls ||
-            !input.allFinite())
+            !horizon::allFinite(input))
         {
             throw std::invalid_argument("graph tangent output mismatch");
         }
         forwardStage(input, geometry, nt + controls, value, jac, true);
-        if (!value.allFinite() || !jac.allFinite())
+        if (!horizon::allFinite(value) || !horizon::allFinite(jac))
         {
             throw EvaluationError("graph tangent output is not finite");
         }
@@ -454,7 +455,7 @@ class GraphFunction final : public Function,
                                 MatrixOutput hessian) override
     {
         if (retraction.rows() != state.stateSize() ||
-            retraction.cols() != state.tangentSize() || !retraction.allFinite())
+            retraction.cols() != state.tangentSize() || !horizon::allFinite(retraction))
         {
             throw std::invalid_argument("graph quadratic retraction mismatch");
         }
@@ -474,7 +475,7 @@ class GraphFunction final : public Function,
         if (!_exact || outputSize() != 1 || input.size() != inputSize() ||
             control_size < 0 || input.size() < ns + control_size ||
             value.size() != 1 || gradient.size() != nd ||
-            hessian.rows() != nd || hessian.cols() != nd || !input.allFinite())
+            hessian.rows() != nd || hessian.cols() != nd || !horizon::allFinite(input))
         {
             throw std::invalid_argument("graph stage quadratic mismatch");
         }
@@ -637,7 +638,7 @@ class GraphFunction final : public Function,
                                     _stageCurvature);
             hessian.topLeftCorner(nt, nt) += _stageCurvature;
         }
-        if (!value.allFinite() || !gradient.allFinite() || !hessian.allFinite())
+        if (!horizon::allFinite(value) || !horizon::allFinite(gradient) || !horizon::allFinite(hessian))
         {
             throw EvaluationError("graph stage quadratic is not finite");
         }
@@ -1109,19 +1110,29 @@ class GraphFunction final : public Function,
             jac = _rows.bottomRows(outputSize());
             return;
         }
+        // Direction rows typically hold a few nonzeros (e.g. dt v + dt^2/2 a):
+        // scatter only those into the column-major Jacobian.
         const int base = int(_values.size()) - outputSize();
+        jac.setZero();
         for (int i = 0; i < outputSize(); ++i)
         {
             if (_identityTangent[i] >= 0)
             {
-                jac.row(_identityTangent[i]) = _rows.row(base + i);
+                const auto row = _rows.row(base + i);
+                const int t = _identityTangent[i];
+                for (int k = 0; k < nd; ++k)
+                {
+                    if (row(k) != 0)
+                    {
+                        jac(t, k) = row(k);
+                    }
+                }
             }
         }
         for (const auto &b : _outputBlocks)
         {
             const auto &w = _work[b.work];
             auto block = jac.middleRows(b.tangent, b.size);
-            block.setZero();
             for (int j = 0; j < int(w.nativeDirections.size()); ++j)
             {
                 const int d = w.nativeDirections[j], c = w.chained[j];
@@ -1132,7 +1143,14 @@ class GraphFunction final : public Function,
                 }
                 else if (kind == DenseRow)
                 {
-                    block.noalias() += w.outputJac.col(j) * _rows.row(c);
+                    const auto row = _rows.row(c);
+                    for (int k = 0; k < nd; ++k)
+                    {
+                        if (row(k) != 0)
+                        {
+                            block.col(k) += row(k) * w.outputJac.col(j);
+                        }
+                    }
                 }
             }
         }

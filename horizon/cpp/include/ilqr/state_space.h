@@ -59,6 +59,14 @@ class StateSpace
     virtual void applyDefectTransport(Input stored, Input predicted, Input gap,
                                       MatrixInput transport, MatrixOutput A,
                                       MatrixOutput B) const;
+    /** Optional closed-form defect -D_from^-1 gap, where gap = difference(
+     * stored, predicted). Returning true asserts that D_from is invertible and
+     * that applyDefectTransport is analytical for the same arguments, i.e. it
+     * does not read its transport argument. False requests linearizeDefect.
+     * For Lie groups with difference = log(stored^-1 predicted), the defect is
+     * J_l(gap) gap = gap. */
+    virtual bool analyticalDefect(Input stored, Input predicted, Input gap,
+                                  VectorOutput defect) const;
     void linearizeDefect(Input from, Input to, VectorOutput gap,
                          MatrixOutput dfrom, MatrixOutput dto,
                          MatrixOutput transport, VectorOutput defect) const;
@@ -95,6 +103,8 @@ class EuclideanSpace final : public StateSpace
     void applyDefectTransport(Input stored, Input predicted, Input gap,
                               MatrixInput transport, MatrixOutput A,
                               MatrixOutput B) const override;
+    bool analyticalDefect(Input stored, Input predicted, Input gap,
+                          VectorOutput defect) const override;
 
   private:
     int _size;
@@ -212,6 +222,8 @@ class ProductSpace final : public StateSpace
     void applyDefectTransport(Input stored, Input predicted, Input gap,
                               MatrixInput transport, MatrixOutput A,
                               MatrixOutput B) const override;
+    bool analyticalDefect(Input stored, Input predicted, Input gap,
+                          VectorOutput defect) const override;
 
   private:
     std::vector<std::shared_ptr<const StateSpace>> _spaces;

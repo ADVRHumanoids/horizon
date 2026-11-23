@@ -598,7 +598,8 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
         return false;
     }
 #ifdef HORIZON_PROFILING
-    utils::Timer cost_timer("quadratize_cost_" + name, on_timer_toc);
+    utils::Timer cost_timer(_timer_name.get("quadratize_cost_", name),
+                            on_timer_toc);
 #endif
     auto &w = *workspace;
     w.setInput(x, u, k, param);
@@ -648,8 +649,9 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
     }
     {
 #ifdef HORIZON_PROFILING
-        utils::Timer derivative_timer("quadratize_derivatives_" + name,
-                                      on_timer_toc);
+        utils::Timer derivative_timer(
+            _derivative_timer_name.get("quadratize_derivatives_", name),
+            on_timer_toc);
 #endif
         w.linearizeLocal(space, geometry, u.size());
     }
@@ -668,7 +670,8 @@ void IterativeLQR::ConstraintEntity::linearizeLocal(
     const ilqr::StageGeometry &geometry)
 {
 #ifdef HORIZON_PROFILING
-    utils::Timer timer("linearize_" + name + "_inner", on_timer_toc);
+    utils::Timer timer(_local_timer_name.get("linearize_", name, "_inner"),
+                       on_timer_toc);
 #endif
     const auto target = targets.find(k);
     const auto &desired = target == targets.end() ? _hdes : target->second;

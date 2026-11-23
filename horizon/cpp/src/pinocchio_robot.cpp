@@ -385,16 +385,20 @@ void PinocchioRobotFunction::Impl::jacobianKinematics(ilqr::Input z,
         }
         return;
     }
-    const ilqr::Vector v = z.segment(model.nq, model.nv);
-    const ilqr::Vector a =
-        quantity == Q::FrameVelocity ? zero : ilqr::Vector(z.tail(model.nv));
-    workspace->ensureKinematicsDerivatives(q, v, a);
-    workspace->ensureFramePlacements(q);
-    ilqr::Matrix dq, dv, da;
+    const auto v = z.segment(model.nq, model.nv);
     if (quantity == Q::FrameVelocity)
     {
-        dq.setZero(6, model.nv);
-        dv = dq;
+        // Velocity derivatives do not depend on the acceleration, so they
+        // reuse RNEA derivatives computed at the same (q, v).
+        workspace->ensureVelocityDerivatives(q, v);
+    }
+    else
+    {
+        workspace->ensureKinematicsDerivatives(q, v, z.tail(model.nv));
+    }
+    workspace->ensureFramePlacements(q);
+    if (quantity == Q::FrameVelocity)
+    {
         detail::frameVelocityDerivatives(model, data(), frame_id, reference, dq,
                                          dv);
         jac.leftCols(model.nv) = dq;
