@@ -1623,6 +1623,20 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
             localB = native->localJac.middleCols(nt, u.size());
             tangent_output = true;
         }
+        else if (auto *graph = dynamic_cast<ilqr::StageTangentLinearization *>(
+                     native->function.get());
+                 graph && graph->hasStageTangentOutput(*space, u.size()))
+        {
+            const int nt = space->tangentSize();
+            const ilqr::StageGeometry access(*space, x, geometry.get());
+            native->localJac.resize(nt, nt + u.size());
+            graph->valueAndStageTangentOutputLinearization(
+                native->z, *space, u.size(), access, native->value,
+                native->localJac);
+            localA = native->localJac.leftCols(nt);
+            localB = native->localJac.rightCols(u.size());
+            tangent_output = true;
+        }
         else
         {
             const ilqr::StageGeometry access(*space, x, geometry.get());

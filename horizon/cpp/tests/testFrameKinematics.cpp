@@ -1,5 +1,6 @@
 #include "horizon/pinocchio_kinematics.h"
 #include "horizon/pinocchio_robot.h"
+#include "ilqr/casadi_function.h"
 #include "ilqr/ilqr_impl.h"
 #include <Eigen/Geometry>
 #include <chrono>
@@ -135,6 +136,66 @@ TEST(FrameKinematics, TangentOutputStepAndInfeasibleDefectTransport)
     Matrix wrong = Matrix::Zero(nv, nv);
     EXPECT_THROW(step->valueAndTangentOutputLinearization(z, prediction, wrong),
                  std::invalid_argument);
+}
+
+TEST(FrameKinematics, GraphDynamicsUsesStepTangentOutput)
+{
+    Robot robot;
+    const int nq = robot.model->nq, nv = robot.model->nv, nx = nq + nv;
+    const double dt = .1;
+    auto velocity = std::make_shared<EuclideanSpace>(nv);
+    auto state = std::make_shared<ProductSpace>(
+        std::vector<std::shared_ptr<const StateSpace>>{robot.space, velocity});
+    auto other = std::make_shared<ProductSpace>(
+        std::vector<std::shared_ptr<const StateSpace>>{
+            std::make_shared<PinocchioConfiguration>(robot.model), velocity});
+    SymbolicFunctionManager manager;
+    auto step =
+        manager.addNative("step", std::make_shared<PinocchioStep>(robot.space, 1.));
+    auto x = casadi::MX::sym("x", nx), u = casadi::MX::sym("u", nv);
+    auto q = x(casadi::Slice(0, nq)), v = x(casadi::Slice(nq, nx));
+    auto next = step(casadi::MX::vertcat({q, dt * v + .5 * dt * dt * u}));
+    manager.addExpression("selected", {x, u},
+                          casadi::MX::vertcat({next, v + dt * u}), false);
+    // The prediction is also read by a Euclidean row: ambient route.
+    manager.addExpression(
+        "reused", {x, u},
+        casadi::MX::vertcat({next, v + dt * u + next(0) * next(1)}), false);
+
+    Vector x0(nx), u0 = Vector::LinSpaced(nv, -.5, .4), z(nx + nv);
+    x0 << robot.q, Vector::LinSpaced(nv, .3, -.2);
+    z << x0, u0;
+    using Access = horizon::IterativeLQRTestAccess;
+    for (const auto *name : {"selected", "reused"})
+    {
+        const auto &spec = manager.at(name);
+        auto probe = spec.function->clone();
+        auto *graph = dynamic_cast<StageTangentLinearization *>(probe.get());
+        ASSERT_NE(graph, nullptr);
+        EXPECT_EQ(graph->hasStageTangentOutput(*state, nv),
+                  std::string(name) == "selected");
+        EXPECT_FALSE(graph->hasStageTangentOutput(*other, nv));
+
+        Access::Dynamics direct(nx, nv), fallback(nx, nv);
+        direct.space = state;
+        fallback.space = other;
+        direct.native = std::make_shared<Access::FunctionWorkspace>(spec, nx, nv);
+        fallback.native =
+            std::make_shared<Access::FunctionWorkspace>(spec, nx, nv);
+        Vector prediction(nx);
+        spec.function->clone()->evaluate(z, prediction);
+        for (double offset : {0., .3, -1.2})
+        {
+            Vector xnext(nx);
+            state->integrate(prediction, Vector::Constant(2 * nv, offset),
+                             xnext);
+            direct.linearize(x0, u0, xnext, 0);
+            fallback.linearize(x0, u0, xnext, 0);
+            EXPECT_LT((direct.A() - fallback.A()).norm(), 1e-9) << name;
+            EXPECT_LT((direct.B() - fallback.B()).norm(), 1e-9) << name;
+            EXPECT_LT((direct.d - fallback.d).norm(), 1e-10) << name;
+        }
+    }
 }
 
 TEST(FrameKinematics, DISABLED_ProfileTangentOutputDefectLinearization)

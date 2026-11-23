@@ -243,6 +243,19 @@ class TangentLinearization
     }
 };
 
+/** A map whose output is a point of localOutputSpace() and whose Jacobian
+ * rows use the tangent chart at the returned value (e.g. stage dynamics). */
+class TangentOutputLinearization
+{
+  public:
+    virtual ~TangentOutputLinearization() = default;
+    /** Null when unavailable (e.g. a wrapper around another function). */
+    virtual const StateSpace *localOutputSpace() const = 0;
+    virtual void valueAndTangentOutputLinearization(Input input,
+                                                    VectorOutput value,
+                                                    MatrixOutput jacobian) = 0;
+};
+
 /** Stage linearization for canonical [dx; du] directions, with parameters
  * fixed. Retraction is the storage derivative at the state in input.
  */
@@ -265,6 +278,21 @@ class StageTangentLinearization
     valueAndStageLinearization(Input input, const StateSpace &state_space,
                                int control_size, MatrixInput retraction,
                                VectorOutput value, MatrixOutput jac) = 0;
+    /** True when the output, a point of `space`, can be linearized directly
+     * in the tangent at the returned value (stage dynamics). */
+    virtual bool hasStageTangentOutput(const StateSpace &, int)
+    {
+        return false;
+    }
+    /** Jacobian rows are tangent coordinates at the returned value. */
+    virtual void valueAndStageTangentOutputLinearization(Input, const StateSpace &,
+                                                         int,
+                                                         const StageGeometry &,
+                                                         VectorOutput,
+                                                         MatrixOutput)
+    {
+        throw std::logic_error("stage tangent output is not supported");
+    }
 };
 
 class StageTangentQuadratic
@@ -349,7 +377,8 @@ class TangentFunction : public Function, public TangentLinearization
  * directions to the tangent at the returned prediction. The exact same state
  * space object must be used by the solver before this contract can be used.
  */
-class TangentDynamics : public TangentFunction
+class TangentDynamics : public TangentFunction,
+                        public TangentOutputLinearization
 {
   public:
     TangentDynamics(std::shared_ptr<const StateSpace> state_space,
@@ -358,8 +387,12 @@ class TangentDynamics : public TangentFunction
     {
         return *_state_space;
     }
+    const StateSpace *localOutputSpace() const override
+    {
+        return _state_space.get();
+    }
     void valueAndTangentOutputLinearization(Input input, VectorOutput value,
-                                            MatrixOutput jacobian);
+                                            MatrixOutput jacobian) override;
 
   protected:
     virtual void tangentOutputLinearization(Input input, VectorOutput value,

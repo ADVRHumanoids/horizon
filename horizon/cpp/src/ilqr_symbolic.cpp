@@ -1,5 +1,6 @@
 #include "ilqr/casadi_function.h"
 #include "ilqr/state_space.h"
+#include <array>
 #include <atomic>
 #include <set>
 
@@ -331,10 +332,12 @@ class GraphFunction final : public Function,
 {
   public:
     GraphFunction(int nin, std::vector<Operation> operations,
-                  casadi::Function symbolic_stage)
+                  casadi::Function symbolic_stage,
+                  std::vector<int> output_selection = {})
         : Function(nin, operations.back().function->outputSize()),
           _operations(std::move(operations)),
-          _symbolicStage(std::move(symbolic_stage))
+          _symbolicStage(std::move(symbolic_stage)),
+          _outputSelection(std::move(output_selection))
     {
         int size = nin;
         _exact = true;
@@ -367,7 +370,8 @@ class GraphFunction final : public Function,
     std::unique_ptr<Function> clone() const override
     {
         return std::make_unique<GraphFunction>(inputSize(), _operations,
-                                               _symbolicStage);
+                                               _symbolicStage,
+                                               _outputSelection);
     }
     const casadi::Function &symbolicStage() const override
     {
@@ -411,6 +415,37 @@ class GraphFunction final : public Function,
         if (!value.allFinite() || !jac.allFinite())
         {
             throw EvaluationError("graph stage linearization is not finite");
+        }
+    }
+    bool hasStageTangentOutput(const StateSpace &state, int controls) override
+    {
+        prepareStage(state, controls);
+        return _tangentOutput;
+    }
+    void valueAndStageTangentOutputLinearization(Input input,
+                                                 const StateSpace &state,
+                                                 int controls,
+                                                 const StageGeometry &geometry,
+                                                 VectorOutput value,
+                                                 MatrixOutput jac) override
+    {
+        prepareStage(state, controls);
+        const int ns = state.stateSize(), nt = state.tangentSize();
+        if (!_tangentOutput)
+        {
+            throw std::logic_error("graph has no stage tangent output");
+        }
+        if (controls < 0 || input.size() != inputSize() ||
+            input.size() < ns + controls || value.size() != ns ||
+            jac.rows() != nt || jac.cols() != nt + controls ||
+            !input.allFinite())
+        {
+            throw std::invalid_argument("graph tangent output mismatch");
+        }
+        forwardStage(input, geometry, nt + controls, value, jac, true);
+        if (!value.allFinite() || !jac.allFinite())
+        {
+            throw EvaluationError("graph tangent output is not finite");
         }
     }
     void valueAndStageQuadratic(Input input, const StateSpace &state,
@@ -742,6 +777,7 @@ class GraphFunction final : public Function,
         {
             _rowKind[v] = dependent[v] ? DenseRow : ZeroRow;
         }
+        prepareTangentOutput(state);
         _planState = &state;
         _planControls = controls;
     }
@@ -755,6 +791,7 @@ class GraphFunction final : public Function,
             // Ambient callers do not rebuild a stage plan before evaluation.
             _work[i].local = nullptr;
             _work[i].direct = _work[i].localQuadratic = false;
+            _work[i].outputDynamics = nullptr;
             _work[i].dispatch = Workspace::Dispatch::Ambient;
             if (_operations[i].native)
             {
@@ -789,8 +826,138 @@ class GraphFunction final : public Function,
         bool localQuadratic = false, direct = false, hasChained = false;
         TangentLinearization *local = nullptr;
         CasadiFunction *casadi = nullptr;
-        Matrix tangentSeeds;
+        // Set when the op's value is a manifold block of the stage output.
+        TangentOutputLinearization *outputDynamics = nullptr;
+        Matrix tangentSeeds, outputJac;
     };
+    struct OutputBlock
+    {
+        int work, tangent, size;
+    };
+    // The output is a point of the stage space whose non-identity components
+    // are selected, unmodified, from direct TangentDynamics calls: those rows
+    // are linearized in the output tangent without retraction or projection.
+    void prepareTangentOutput(const StateSpace &state)
+    {
+        _tangentOutput = false;
+        _outputBlocks.clear();
+        for (auto &w : _work)
+        {
+            w.outputDynamics = nullptr;
+        }
+        const auto *outer = _work.back().casadi;
+        if (!outer || outputSize() != state.stateSize() ||
+            _outputSelection.size() != size_t(outputSize()))
+        {
+            return;
+        }
+        std::vector<std::array<int, 3>> components;
+        manifoldComponents(state, 0, 0, components);
+        std::vector<std::pair<int, TangentOutputLinearization *>> found;
+        for (const auto &[storage, tangent, size] : components)
+        {
+            (void)size;
+            const int source = _outputSelection[storage];
+            int index = -1;
+            for (size_t i = 0; i + 1 < _work.size(); ++i)
+            {
+                index = _work[i].offset == source ? int(i) : index;
+            }
+            if (index < 0 || !_operations[index].native || !_work[index].direct)
+            {
+                return;
+            }
+            auto *dynamics = dynamic_cast<TangentOutputLinearization *>(
+                _work[index].function.get());
+            const auto *component = componentAt(state, storage, 0);
+            if (!dynamics || !component ||
+                dynamics->localOutputSpace() != component)
+            {
+                return;
+            }
+            const int end = source + component->stateSize();
+            for (int i = 0; i < component->stateSize(); ++i)
+            {
+                if (_outputSelection[storage + i] != source + i)
+                {
+                    return;
+                }
+            }
+            // Only the outer selection may read the prediction.
+            for (size_t i = 0; i + 1 < _work.size(); ++i)
+            {
+                for (int input : _operations[i].inputs)
+                {
+                    if (input >= source && input < end)
+                    {
+                        return;
+                    }
+                }
+            }
+            const auto &rows = outer->jacobianRows();
+            const auto &cols = outer->jacobianColumns();
+            for (size_t k = 0; k < rows.size(); ++k)
+            {
+                const int input = _operations.back().inputs[cols[k]];
+                if (input >= source && input < end &&
+                    _outputSelection[rows[k]] != input)
+                {
+                    return;
+                }
+            }
+            found.push_back({index, dynamics});
+            _outputBlocks.push_back(
+                {index, tangent, component->tangentSize()});
+        }
+        for (const auto &[index, dynamics] : found)
+        {
+            _work[index].outputDynamics = dynamics;
+        }
+        _tangentOutput = true;
+    }
+    // Components containing non-identity coordinates: {storage, tangent,
+    // tangent size}. Products recurse; other spaces form one block.
+    void manifoldComponents(const StateSpace &space, int storage, int tangent,
+                            std::vector<std::array<int, 3>> &out) const
+    {
+        bool identity = true;
+        for (int i = 0; i < space.stateSize(); ++i)
+        {
+            identity = identity && _identityTangent[storage + i] >= 0;
+        }
+        if (identity)
+        {
+            return;
+        }
+        if (const auto *product = dynamic_cast<const ProductSpace *>(&space))
+        {
+            for (const auto &component : product->components())
+            {
+                manifoldComponents(*component, storage, tangent, out);
+                storage += component->stateSize();
+                tangent += component->tangentSize();
+            }
+            return;
+        }
+        out.push_back({storage, tangent, space.tangentSize()});
+    }
+    static const StateSpace *componentAt(const StateSpace &space, int storage,
+                                         int offset)
+    {
+        if (const auto *product = dynamic_cast<const ProductSpace *>(&space))
+        {
+            for (const auto &component : product->components())
+            {
+                if (storage < offset + component->stateSize())
+                {
+                    return componentAt(*component, storage, offset);
+                }
+                offset += component->stateSize();
+            }
+            return nullptr;
+        }
+        return storage == offset ? &space : nullptr;
+    }
     using RowMatrix =
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
     static constexpr int DenseRow = -1, ZeroRow = -2;
@@ -823,7 +990,8 @@ class GraphFunction final : public Function,
     // Stage forward mode: row-major direction rows, implicit unit seeds, and
     // sparse CasADi Jacobian entries applied directly onto parent rows.
     void forwardStage(Input x, const StageGeometry &geometry, int nd,
-                      VectorOutput value, MatrixOutput jac)
+                      VectorOutput value, MatrixOutput jac,
+                      bool tangent_output = false)
     {
         _values.head(inputSize()) = x;
         _rows.resize(_values.size(), nd);
@@ -866,6 +1034,15 @@ class GraphFunction final : public Function,
             const auto *local_space =
                 local ? local->localInputSpace() : nullptr;
             const int nl = local_space ? local_space->tangentSize() : 0;
+            if (tangent_output && w.outputDynamics)
+            {
+                // Consumed only by the output selection: no ambient rows.
+                w.outputJac.resize(
+                    w.outputDynamics->localOutputSpace()->tangentSize(), nl);
+                w.outputDynamics->valueAndTangentOutputLinearization(
+                    w.input, result, w.outputJac);
+                continue;
+            }
             if (w.dispatch == Workspace::Dispatch::TangentJacobian)
             {
                 _localJac.resize(m, nl);
@@ -927,7 +1104,38 @@ class GraphFunction final : public Function,
             _rows.middleRows(off, m) = _product;
         }
         value = _values.tail(outputSize());
-        jac = _rows.bottomRows(outputSize());
+        if (!tangent_output)
+        {
+            jac = _rows.bottomRows(outputSize());
+            return;
+        }
+        const int base = int(_values.size()) - outputSize();
+        for (int i = 0; i < outputSize(); ++i)
+        {
+            if (_identityTangent[i] >= 0)
+            {
+                jac.row(_identityTangent[i]) = _rows.row(base + i);
+            }
+        }
+        for (const auto &b : _outputBlocks)
+        {
+            const auto &w = _work[b.work];
+            auto block = jac.middleRows(b.tangent, b.size);
+            block.setZero();
+            for (int j = 0; j < int(w.nativeDirections.size()); ++j)
+            {
+                const int d = w.nativeDirections[j], c = w.chained[j];
+                const int kind = c >= 0 ? _rowKind[c] : ZeroRow;
+                if (d >= 0 || kind >= 0)
+                {
+                    block.col(d >= 0 ? d : kind) += w.outputJac.col(j);
+                }
+                else if (kind == DenseRow)
+                {
+                    block.noalias() += w.outputJac.col(j) * _rows.row(c);
+                }
+            }
+        }
     }
     // Tangent seeds of a direct native call: unit rows for mapped stage
     // directions, directional rows of chained Euclidean inputs.
@@ -1108,6 +1316,9 @@ class GraphFunction final : public Function,
         _stageCurvature;
     RowMatrix _rows;
     std::vector<int> _rowKind;
+    std::vector<int> _outputSelection;
+    std::vector<OutputBlock> _outputBlocks;
+    bool _tangentOutput = false;
     std::vector<int> _identityTangent;
     const StateSpace *_planState = nullptr;
     int _planControls = -1;
@@ -1197,6 +1408,7 @@ void SymbolicFunctionManager::addExpression(
         indices.push_back(i);
     }
     int offset = nin;
+    bool dynamics = false;
     std::vector<Operation> operations;
     for (size_t i = 0; i < _calls->size(); ++i)
     {
@@ -1237,6 +1449,15 @@ void SymbolicFunctionManager::addExpression(
             indices.push_back(offset++);
         }
         symbols.push_back(call.result);
+        dynamics = dynamics ||
+            std::dynamic_pointer_cast<const TangentOutputLinearization>(
+                call.function);
+    }
+    // Output rows that select graph values (stage tangent-output dynamics).
+    std::vector<int> output_selection;
+    if (dynamics)
+    {
+        output_selection = selectedRows(expression, symbols, indices);
     }
     operations.push_back(symbolicOperation(name + "_outer", expression, symbols,
                                            indices, exact));
@@ -1251,8 +1472,9 @@ void SymbolicFunctionManager::addExpression(
         symbolic_stage = casadi::Function(name + "_stage", inputs, {expression},
                                           input_names, {"f"});
     }
-    auto function = std::make_shared<GraphFunction>(nin, std::move(operations),
-                                                    std::move(symbolic_stage));
+    auto function = std::make_shared<GraphFunction>(
+        nin, std::move(operations), std::move(symbolic_stage),
+        std::move(output_selection));
     if (exact && !function->hasHessian())
     {
         throw std::invalid_argument(

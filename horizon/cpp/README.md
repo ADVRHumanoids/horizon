@@ -313,7 +313,11 @@ serial/parallel agreement, both solver paths, and worker failure propagation.
 `TangentDynamics` exposes a prediction in storage coordinates and a Jacobian
 in the prediction's tangent coordinates. The direct solver path requires the
 same state-space instance; other functions retain the ambient compatibility
-path. With Pinocchio enabled, a small nonzero-defect direct/fallback comparison
+path. Symbolic dynamics graphs use the same route when every non-identity
+state component of the output is selected, unmodified, from a direct
+`TangentDynamics` call (e.g. `vertcat(step(q, dt*v), v + dt*a)`) and nothing
+else reads that prediction; identity coordinates keep their graph rows. Any
+other output falls back to projecting the ambient Jacobian. With Pinocchio enabled, a small nonzero-defect direct/fallback comparison
 can be run with:
 
 ```bash

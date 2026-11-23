@@ -105,7 +105,9 @@ void Function::multiplyJacobian(MatrixInput jac, MatrixInput directions,
 
 namespace
 {
-class CachedFunction final : public Function, public TangentLinearization
+class CachedFunction final : public Function,
+                             public TangentLinearization,
+                             public TangentOutputLinearization
 {
   public:
     explicit CachedFunction(const Function &source)
@@ -113,6 +115,11 @@ class CachedFunction final : public Function, public TangentLinearization
           _source(source.clone()), _input(inputSize()), _value(outputSize())
     {
         _tangent = dynamic_cast<TangentLinearization *>(_source.get());
+        _output = dynamic_cast<TangentOutputLinearization *>(_source.get());
+        if (_output && !_output->localOutputSpace())
+        {
+            _output = nullptr;
+        }
         if (_tangent && !_tangent->localInputSpace())
         {
             _tangent = nullptr;
@@ -192,6 +199,23 @@ class CachedFunction final : public Function, public TangentLinearization
         linearize(x);
         value = _value;
         jac = _jac;
+    }
+    const StateSpace *localOutputSpace() const override
+    {
+        return _output ? _output->localOutputSpace() : nullptr;
+    }
+    void valueAndTangentOutputLinearization(Input x, VectorOutput value,
+                                            MatrixOutput jac) override
+    {
+        if (!_output)
+        {
+            throw std::logic_error("cached tangent output unavailable");
+        }
+        prepare(x);
+        _hasValue = false;
+        _output->valueAndTangentOutputLinearization(x, _value, jac);
+        _hasValue = true;
+        value = _value;
     }
     void setEvaluationContext(
         const std::shared_ptr<EvaluationContext> &context) override
@@ -300,6 +324,7 @@ class CachedFunction final : public Function, public TangentLinearization
     Vector _input, _value;
     Matrix _jac, _projection, _directions;
     TangentLinearization *_tangent = nullptr;
+    TangentOutputLinearization *_output = nullptr;
     bool _hasInput = false, _hasValue = false, _hasJac = false;
 };
 } // namespace
