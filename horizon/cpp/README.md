@@ -518,6 +518,13 @@ reporting. It clones the prototype into a solver-owned workspace. Cost objects
 at different nodes read that workspace after preparation completes. Selected
 nodes are gathered in registration order, so inactive nodes are not queried.
 
+Every query enters the cost. Derivative passes differentiate only the rows
+whose softplus argument `(margin - clearance) / smoothing` exceeds -50; the
+others contribute less than `weight * 4e-44` to any gradient or Hessian
+entry. Far self pairs skip the distance square root. Statistics report
+`queries_ms` for the residual pass, which also collects contributing rows, and
+`accumulation_ms` for their tangent Jacobians plus the Gauss–Newton reduction.
+
 For a state containing additional components, pass its stored dimension and
 configuration offset to the cost constructor, and the matching tangent block
 offset to `setBatchedCost`. The caller must use a state space whose configuration

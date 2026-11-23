@@ -215,6 +215,68 @@ void PinocchioConfiguration::retractionJacobian(ilqr::Input q,
         scaleUnitCoordinates(model->joints[i], q, j);
     }
 }
+void PinocchioConfiguration::retractionHessian(ilqr::Input q,
+                                               ilqr::Input weights,
+                                               ilqr::MatrixOutput hess) const
+{
+    // integrate() acts joint by joint, so cross-joint second derivatives
+    // vanish, and so does the whole block of a joint whose storage weights
+    // are zero or whose coordinates retract by plain addition.
+    hess.setZero();
+    ilqr::Vector d, pp, pm, mp, mm;
+    for (pinocchio::JointIndex i = 1; i < model->njoints; ++i)
+    {
+        const auto &joint = model->joints[i];
+        const int iq = joint.idx_q(), nq = joint.nq(), iv = joint.idx_v(),
+                  nv = joint.nv();
+        if (nv == 0 || weights.segment(iq, nq).isZero(0))
+        {
+            continue;
+        }
+        bool linear = true;
+        for (int k = 0; k < nq && linear; ++k)
+        {
+            linear = _identity_coordinates[iq + k] >= 0;
+        }
+        if (linear)
+        {
+            continue;
+        }
+        ilqr::CompatibilityDiagnostics::hit(
+            this, ilqr::CompatibilityKind::NumericalCurvature);
+        if (!d.size())
+        {
+            d.setZero(model->nv);
+            pp.resize(model->nq);
+            pm.resize(model->nq);
+            mp.resize(model->nq);
+            mm.resize(model->nq);
+        }
+        const double eps = 1e-4;
+        const auto w = weights.segment(iq, nq);
+        for (int a = 0; a < nv; ++a)
+        {
+            for (int b = 0; b <= a; ++b)
+            {
+                d.setZero();
+                d(iv + a) += eps;
+                d(iv + b) += eps;
+                integrate(q, d, pp);
+                d(iv + b) -= 2 * eps;
+                integrate(q, d, pm);
+                d(iv + a) -= 2 * eps;
+                integrate(q, d, mm);
+                d(iv + b) += 2 * eps;
+                integrate(q, d, mp);
+                const double h =
+                    w.dot(pp.segment(iq, nq) - pm.segment(iq, nq) -
+                          mp.segment(iq, nq) + mm.segment(iq, nq)) /
+                    (4 * eps * eps);
+                hess(iv + a, iv + b) = hess(iv + b, iv + a) = h;
+            }
+        }
+    }
+}
 void PinocchioConfiguration::tangentProjection(
     ilqr::Input q, ilqr::MatrixOutput projection) const
 {

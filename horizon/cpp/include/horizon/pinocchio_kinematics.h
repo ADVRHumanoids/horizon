@@ -26,6 +26,11 @@ class PinocchioConfiguration final : public ilqr::StateSpace
     void difference(ilqr::Input a, ilqr::Input b,
                     ilqr::VectorOutput out) const override;
     void retractionJacobian(ilqr::Input q, ilqr::MatrixOutput j) const override;
+    /** Block diagonal by joint. Vector-space joints contribute exactly zero;
+     * other joints with nonzero weights use finite differences on their own
+     * tangent block only. */
+    void retractionHessian(ilqr::Input q, ilqr::Input weights,
+                           ilqr::MatrixOutput hess) const override;
     void tangentProjection(ilqr::Input q,
                            ilqr::MatrixOutput projection) const override;
     void differenceJacobians(ilqr::Input a, ilqr::Input b, ilqr::MatrixOutput A,

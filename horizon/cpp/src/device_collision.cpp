@@ -1,5 +1,6 @@
 #include "horizon/device_collision.h"
 #include <Kokkos_Core.hpp>
+#include <Kokkos_NestedSort.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -120,63 +121,266 @@ KOKKOS_INLINE_FUNCTION void act(const double *pose, const double *p,
     }
 }
 
-// Add g^T dp/dq for one sphere. Every invocation owns one residual row;
-// common ancestors cancel naturally for self-collision, without atomics.
-template <class JV, class TV, class SV>
-KOKKOS_INLINE_FUNCTION void project(const JV &joints, const TV &transforms,
-                                    const SV &spheres, const V3 &centers,
-                                    const V3 &jac, int node, int row,
-                                    int sphere, const double *g, double sign)
+using I1 = Kokkos::View<int *, Memory>;
+using I2 = Kokkos::View<int **, Kokkos::LayoutRight, Memory>;
+using Team = Kokkos::TeamPolicy<Space>::member_type;
+
+// Rows with z = (margin - clearance) / smoothing <= this bound have residual
+// and residual slope below smoothing * e^-50 and e^-50. Their Gauss-Newton
+// gradient and Hessian terms are below weight * 4e-44 times squared Jacobian
+// norms, far under double resolution, so derivative passes skip them. Their
+// values still enter the cost.
+constexpr double inactive_z = -50.;
+// Residual Jacobian rows hold nv tangent columns, the residual, the scaled
+// center-space gradient and both sphere indices (the second is -1 for SDF).
+constexpr int row_extra = 6;
+
+// Tangent columns of `joint` in d residual / dq for sphere `sphere`, added
+// with `sign` when the joint moves it. Every joint owns its columns.
+template <class JV, class TV, class SV, class CV>
+KOKKOS_INLINE_FUNCTION void
+jointColumns(const JV &joints, const TV &transforms, const SV &spheres,
+             const CV &centers, int node, int joint, int sphere,
+             const double *g, double sign, double *cols)
 {
-    int joint = spheres(sphere).joint;
-    while (joint)
+    int ancestor = spheres(sphere).joint;
+    while (ancestor && ancestor != joint)
     {
-        const auto data = joints(joint);
-        double pose[12];
-        for (int a = 0; a < 12; ++a)
+        ancestor = joints(ancestor).parent;
+    }
+    if (!ancestor)
+    {
+        return;
+    }
+    const auto data = joints(joint);
+    double pose[12], relative[3], cross[3];
+    for (int a = 0; a < 12; ++a)
+    {
+        pose[a] = transforms(node, joint, a);
+    }
+    for (int a = 0; a < 3; ++a)
+    {
+        relative[a] = centers(node, sphere, a) - pose[9 + a];
+    }
+    cross[0] = relative[1] * g[2] - relative[2] * g[1];
+    cross[1] = relative[2] * g[0] - relative[0] * g[2];
+    cross[2] = relative[0] * g[1] - relative[1] * g[0];
+    if (data.type == DeviceRobotModel::FreeFlyer)
+    {
+        for (int col = 0; col < 3; ++col)
         {
-            pose[a] = transforms(node, joint, a);
-        }
-        double relative[3], cross[3];
-        for (int a = 0; a < 3; ++a)
-        {
-            relative[a] = centers(node, sphere, a) - pose[9 + a];
-        }
-        cross[0] = relative[1] * g[2] - relative[2] * g[1];
-        cross[1] = relative[2] * g[0] - relative[0] * g[2];
-        cross[2] = relative[0] * g[1] - relative[1] * g[0];
-        if (data.type == DeviceRobotModel::FreeFlyer)
-        {
-            for (int col = 0; col < 3; ++col)
-            {
-                for (int a = 0; a < 3; ++a)
-                {
-                    jac(node, row, data.v + col) +=
-                        sign * g[a] * pose[3 * a + col];
-                    jac(node, row, data.v + 3 + col) +=
-                        sign * cross[a] * pose[3 * a + col];
-                }
-            }
-        }
-        else if (data.type != DeviceRobotModel::Fixed)
-        {
-            double result = 0.;
             for (int a = 0; a < 3; ++a)
             {
-                double axis = 0.;
-                for (int b = 0; b < 3; ++b)
-                {
-                    axis += pose[3 * a + b] * data.axis[b];
-                }
-                result += axis *
-                    (data.type == DeviceRobotModel::Prismatic ? g[a]
-                                                              : cross[a]);
+                cols[col] += sign * g[a] * pose[3 * a + col];
+                cols[3 + col] += sign * cross[a] * pose[3 * a + col];
             }
-            jac(node, row, data.v) += sign * result;
         }
-        joint = data.parent;
+    }
+    else if (data.type != DeviceRobotModel::Fixed)
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            double axis = 0.;
+            for (int b = 0; b < 3; ++b)
+            {
+                axis += pose[3 * a + b] * data.axis[b];
+            }
+            cols[0] += sign * axis *
+                (data.type == DeviceRobotModel::Prismatic ? g[a] : cross[a]);
+        }
     }
 }
+
+// Joint placement times joint motion, as [R row-major | p].
+template <class QV>
+KOKKOS_INLINE_FUNCTION void placedJoint(const DeviceRobotModel::Joint &data,
+                                        const QV &q, int node, double *placed)
+{
+    double motion[12];
+    identity(motion);
+    if (data.type == DeviceRobotModel::FreeFlyer)
+    {
+        const double x = q(node, data.q + 3), y = q(node, data.q + 4),
+                     z = q(node, data.q + 5), t = q(node, data.q + 6);
+        motion[0] = 1 - 2 * (y * y + z * z);
+        motion[1] = 2 * (x * y - z * t);
+        motion[2] = 2 * (x * z + y * t);
+        motion[3] = 2 * (x * y + z * t);
+        motion[4] = 1 - 2 * (x * x + z * z);
+        motion[5] = 2 * (y * z - x * t);
+        motion[6] = 2 * (x * z - y * t);
+        motion[7] = 2 * (y * z + x * t);
+        motion[8] = 1 - 2 * (x * x + y * y);
+        for (int a = 0; a < 3; ++a)
+        {
+            motion[9 + a] = q(node, data.q + a);
+        }
+    }
+    else if (data.type == DeviceRobotModel::Revolute ||
+             data.type == DeviceRobotModel::Continuous)
+    {
+        const double cosine = data.type == DeviceRobotModel::Continuous
+            ? q(node, data.q)
+            : Kokkos::cos(q(node, data.q));
+        const double sine = data.type == DeviceRobotModel::Continuous
+            ? q(node, data.q + 1)
+            : Kokkos::sin(q(node, data.q));
+        for (int a = 0; a < 3; ++a)
+        {
+            for (int b = 0; b < 3; ++b)
+            {
+                motion[3 * a + b] = (a == b ? cosine : 0.) +
+                    (1 - cosine) * data.axis[a] * data.axis[b];
+            }
+        }
+        motion[1] -= sine * data.axis[2];
+        motion[2] += sine * data.axis[1];
+        motion[3] += sine * data.axis[2];
+        motion[5] -= sine * data.axis[0];
+        motion[6] -= sine * data.axis[1];
+        motion[7] += sine * data.axis[0];
+    }
+    else if (data.type == DeviceRobotModel::Prismatic)
+    {
+        for (int a = 0; a < 3; ++a)
+        {
+            motion[9 + a] = q(node, data.q) * data.axis[a];
+        }
+    }
+    compose(data.placement, motion, placed);
+}
+
+// World pose of one joint, composed from the joint up to the root, so every
+// (node, joint) pair is independent. Joint 0 is the universe.
+template <class JV, class QV>
+KOKKOS_INLINE_FUNCTION void worldPose(const JV &joints, const QV &q, int node,
+                                      int joint, double *world)
+{
+    if (!joint)
+    {
+        identity(world);
+        return;
+    }
+    placedJoint(joints(joint), q, node, world);
+    for (int parent = joints(joint).parent; parent;
+         parent = joints(parent).parent)
+    {
+        double placed[12], child[12];
+        for (int a = 0; a < 12; ++a)
+        {
+            child[a] = world[a];
+        }
+        placedJoint(joints(parent), q, node, placed);
+        compose(placed, child, world);
+    }
+}
+
+// Clearance and its unit center-space gradient for one query: an SDF lookup
+// for sphere `query < ns` when an environment grid exists, otherwise a pair.
+struct Queries
+{
+    Kokkos::View<DeviceRobotModel::Sphere *, Memory> spheres;
+    Kokkos::View<int **, Kokkos::LayoutRight, Memory> pairs;
+    Kokkos::View<float *, Memory> grid;
+    V3 centers;
+    bool environment;
+    int ns, nx, ny, nz;
+    double ox, oy, oz, voxel, margin, smoothing;
+    struct Result
+    {
+        double z, residual, g[3];
+        int i, other;
+        bool env;
+    };
+    // False for out-of-grid or nonfinite queries.
+    KOKKOS_INLINE_FUNCTION bool evaluate(int node, int query, Result &r) const
+    {
+        double clear = 0.;
+        r.g[0] = r.g[1] = r.g[2] = 0.;
+        r.i = r.other = 0;
+        r.env = environment && query < ns;
+        if (r.env)
+        {
+            const int i = r.i = query;
+            const double p[3] = {(centers(node, i, 0) - ox) / voxel,
+                                 (centers(node, i, 1) - oy) / voxel,
+                                 (centers(node, i, 2) - oz) / voxel};
+            if (!Kokkos::isfinite(p[0]) || !Kokkos::isfinite(p[1]) ||
+                !Kokkos::isfinite(p[2]) || p[0] < 0 || p[1] < 0 || p[2] < 0 ||
+                p[0] > nx - 1 || p[1] > ny - 1 || p[2] > nz - 1)
+            {
+                return false;
+            }
+            const int dims[3] = {nx, ny, nz};
+            int lo[3];
+            double f[3];
+            for (int a = 0; a < 3; ++a)
+            {
+                lo[a] = int(Kokkos::floor(p[a]));
+                if (lo[a] > dims[a] - 2)
+                {
+                    lo[a] = dims[a] - 2;
+                }
+                f[a] = p[a] - lo[a];
+            }
+            for (int z = 0; z < 2; ++z)
+            {
+                for (int y = 0; y < 2; ++y)
+                {
+                    for (int x = 0; x < 2; ++x)
+                    {
+                        const double wx = x ? f[0] : 1 - f[0],
+                                     wy = y ? f[1] : 1 - f[1],
+                                     wz = z ? f[2] : 1 - f[2];
+                        const double v = grid(
+                            (std::size_t(lo[2] + z) * ny + lo[1] + y) * nx +
+                            lo[0] + x);
+                        clear += wx * wy * wz * v;
+                        r.g[0] += (x ? 1. : -1.) * wy * wz * v / voxel;
+                        r.g[1] += (y ? 1. : -1.) * wx * wz * v / voxel;
+                        r.g[2] += (z ? 1. : -1.) * wx * wy * v / voxel;
+                    }
+                }
+            }
+            clear -= spheres(i).radius;
+        }
+        else
+        {
+            const int pair = query - (environment ? ns : 0);
+            r.i = pairs(pair, 0);
+            r.other = pairs(pair, 1);
+            double norm = 1e-24;
+            for (int a = 0; a < 3; ++a)
+            {
+                r.g[a] = centers(node, r.i, a) - centers(node, r.other, a);
+                norm += r.g[a] * r.g[a];
+            }
+            // Far pairs, z < inactive_z: residual below smoothing * e^-50.
+            // Skip the double-precision sqrt/exp/log1p, scarce on most GPUs.
+            const double reach = spheres(r.i).radius + spheres(r.other).radius +
+                margin - inactive_z * smoothing;
+            if (norm > reach * reach)
+            {
+                r.z = inactive_z - 1.;
+                r.residual = 0.;
+                return true;
+            }
+            const double length = Kokkos::sqrt(norm);
+            clear = length - spheres(r.i).radius - spheres(r.other).radius;
+            for (int a = 0; a < 3; ++a)
+            {
+                r.g[a] /= length;
+            }
+        }
+        const double z = r.z = (margin - clear) / smoothing;
+        r.residual = smoothing *
+            (z > 40
+                 ? z
+                 : (z < -40 ? Kokkos::exp(z) : Kokkos::log1p(Kokkos::exp(z))));
+        return Kokkos::isfinite(r.residual);
+    }
+};
+
 struct SharedStatistics
 {
     std::mutex mutex;
@@ -209,6 +413,9 @@ struct DeviceCollisionCost::Impl
     V2 q;
     R2 result;
     V3 transforms, centers, jac;
+    // Derivative passes compact the rows that can contribute per node.
+    I1 active_count;
+    I2 active;
     V2::HostMirror host_q;
     R2::HostMirror host_result;
     ilqr::Vector values;
@@ -271,6 +478,8 @@ struct DeviceCollisionCost::Impl
             values.resize(n);
             jac = V3();
             result = R2();
+            active_count = I1();
+            active = I2();
         }
         const int columns = deriv ? 1 + nv + packed : 1;
         if (result.extent(1) < std::size_t(columns))
@@ -280,15 +489,23 @@ struct DeviceCollisionCost::Impl
         }
         if (deriv && !jac.extent(0))
         {
-            const std::size_t rows = (64u * 1024u * 1024u) /
-                (std::size_t(n) * (nv + 1) * sizeof(double));
+            // The 64 MiB budget covers the row compaction lists and the
+            // residual Jacobian tile.
+            const std::size_t budget = 64u * 1024u * 1024u,
+                              lists =
+                                  std::size_t(n) * c.outputs() * sizeof(int);
+            const std::size_t rows = budget > lists ? (budget - lists) /
+                    (std::size_t(n) * (nv + row_extra) * sizeof(double))
+                                                    : 0;
             if (rows < 1)
             {
                 throw std::invalid_argument("one collision query tile exceeds "
                                             "the 64 MiB workspace budget");
             }
             tile = std::min<std::size_t>(c.outputs(), rows);
-            jac = V3("resident residual Jacobians", n, tile, nv + 1);
+            jac = V3("resident residual Jacobians", n, tile, nv + row_extra);
+            active_count = I1("active collision rows", n);
+            active = I2("active collision queries", n, c.outputs());
             gradients.resize(nv, n);
             hessians.resize(packed, n);
         }
@@ -296,7 +513,8 @@ struct DeviceCollisionCost::Impl
         bytes = joints.span() * sizeof(DeviceRobotModel::Joint) +
             spheres.span() * sizeof(DeviceRobotModel::Sphere) +
             pairs.span() * sizeof(int) + grid.span() * sizeof(float) +
-            sizeof(int) +
+            sizeof(int) + active_count.span() * sizeof(int) +
+            active.span() * sizeof(int) +
             (q.span() + transforms.span() + centers.span() + jac.span() +
              result.span()) *
                 sizeof(double);
@@ -539,7 +757,6 @@ void DeviceCollisionCost::prepare(ilqr::MatrixInput states, bool derivatives)
     w.timer.start();
     Kokkos::deep_copy(w.q, w.host_q);
     Kokkos::deep_copy(w.error, 0);
-    Kokkos::deep_copy(active_result, 0.);
     stat.upload_ms = w.timer.stop();
     const auto q = w.q;
     const auto joints = w.joints;
@@ -547,275 +764,224 @@ void DeviceCollisionCost::prepare(ilqr::MatrixInput states, bool derivatives)
     const auto transforms = w.transforms;
     const auto centers = w.centers;
     const auto error = w.error;
+    // One team per node: each joint composes its own chain to the root, then
+    // spheres read the finished transforms.
     w.timer.start();
     Kokkos::parallel_for(
-        "collision device forward kinematics", Kokkos::RangePolicy<Space>(0, n),
-        KOKKOS_LAMBDA(int node) {
-            for (int joint = 0; joint < nj; ++joint)
-            {
-                const auto data = joints(joint);
-                double motion[12], placed[12], parent[12], world[12];
-                identity(motion);
-                if (data.type == DeviceRobotModel::FreeFlyer)
-                {
-                    const double x = q(node, data.q + 3),
-                                 y = q(node, data.q + 4),
-                                 z = q(node, data.q + 5),
-                                 t = q(node, data.q + 6);
-                    motion[0] = 1 - 2 * (y * y + z * z);
-                    motion[1] = 2 * (x * y - z * t);
-                    motion[2] = 2 * (x * z + y * t);
-                    motion[3] = 2 * (x * y + z * t);
-                    motion[4] = 1 - 2 * (x * x + z * z);
-                    motion[5] = 2 * (y * z - x * t);
-                    motion[6] = 2 * (x * z - y * t);
-                    motion[7] = 2 * (y * z + x * t);
-                    motion[8] = 1 - 2 * (x * x + y * y);
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        motion[9 + a] = q(node, data.q + a);
-                    }
-                }
-                else if (data.type == DeviceRobotModel::Revolute ||
-                         data.type == DeviceRobotModel::Continuous)
-                {
-                    const double cosine =
-                        data.type == DeviceRobotModel::Continuous
-                        ? q(node, data.q)
-                        : Kokkos::cos(q(node, data.q));
-                    const double sine =
-                        data.type == DeviceRobotModel::Continuous
-                        ? q(node, data.q + 1)
-                        : Kokkos::sin(q(node, data.q));
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        for (int b = 0; b < 3; ++b)
-                        {
-                            motion[3 * a + b] = (a == b ? cosine : 0.) +
-                                (1 - cosine) * data.axis[a] * data.axis[b];
-                        }
-                    }
-                    motion[1] -= sine * data.axis[2];
-                    motion[2] += sine * data.axis[1];
-                    motion[3] += sine * data.axis[2];
-                    motion[5] -= sine * data.axis[0];
-                    motion[6] -= sine * data.axis[1];
-                    motion[7] += sine * data.axis[0];
-                }
-                else if (data.type == DeviceRobotModel::Prismatic)
-                {
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        motion[9 + a] = q(node, data.q) * data.axis[a];
-                    }
-                }
-                compose(data.placement, motion, placed);
-                if (joint)
-                {
-                    for (int a = 0; a < 12; ++a)
-                    {
-                        parent[a] = transforms(node, data.parent, a);
-                    }
-                    compose(parent, placed, world);
-                }
-                else
-                {
-                    identity(world);
-                }
-                for (int a = 0; a < 12; ++a)
-                {
-                    transforms(node, joint, a) = world[a];
-                }
-            }
-            for (int sphere = 0; sphere < ns; ++sphere)
-            {
-                double pose[12], p[3];
-                for (int a = 0; a < 12; ++a)
-                {
-                    pose[a] = transforms(node, spheres(sphere).joint, a);
-                }
-                act(pose, spheres(sphere).center, p);
-                for (int a = 0; a < 3; ++a)
-                {
-                    centers(node, sphere, a) = p[a];
-                }
-            }
+        "collision device forward kinematics",
+        Kokkos::TeamPolicy<Space>(n, Kokkos::AUTO),
+        KOKKOS_LAMBDA(const Team &team) {
+            const int node = team.league_rank();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, nj),
+                                 [&](int joint)
+                                 {
+                                     double world[12];
+                                     worldPose(joints, q, node, joint, world);
+                                     for (int a = 0; a < 12; ++a)
+                                     {
+                                         transforms(node, joint, a) = world[a];
+                                     }
+                                 });
+            team.team_barrier();
+            Kokkos::parallel_for(Kokkos::TeamThreadRange(team, ns),
+                                 [&](int sphere)
+                                 {
+                                     double pose[12], p[3];
+                                     const int joint = spheres(sphere).joint;
+                                     for (int a = 0; a < 12; ++a)
+                                     {
+                                         pose[a] = transforms(node, joint, a);
+                                     }
+                                     act(pose, spheres(sphere).center, p);
+                                     for (int a = 0; a < 3; ++a)
+                                     {
+                                         centers(node, sphere, a) = p[a];
+                                     }
+                                 });
         });
     stat.kinematics_ms = w.timer.stop();
     ++stat.kernel_launches;
-    const auto grid = w.grid;
-    const auto pairs = w.pairs;
     const auto jac = w.jac;
     const auto result = w.result;
-    const bool environment = bool(c.grid);
-    const int nx = environment ? c.grid->dimensions().x() : 0,
-              ny = environment ? c.grid->dimensions().y() : 0,
-              nz = environment ? c.grid->dimensions().z() : 0;
-    const double ox = environment ? c.grid->origin().x() : 0.,
-                 oy = environment ? c.grid->origin().y() : 0.,
-                 oz = environment ? c.grid->origin().z() : 0.;
-    const double voxel = environment ? c.grid->voxelSize() : 1.,
-                 margin = c.margin, smoothing = c.smoothing, weight = c.weight;
-    const int tile = derivatives ? w.tile : outputs;
-    for (int first = 0; first < outputs; first += tile)
-    {
-        const int rows = std::min(tile, outputs - first);
-        w.timer.start();
-        Kokkos::parallel_for(
-            "collision device residuals and tangent derivatives",
-            Kokkos::RangePolicy<Space>(0, n * rows), KOKKOS_LAMBDA(int index) {
-                const int node = index / rows, row = index % rows,
-                          query = first + row;
-                if (derivatives)
+    const auto count = w.active_count;
+    const auto active = w.active;
+    Queries queries;
+    queries.spheres = spheres;
+    queries.pairs = w.pairs;
+    queries.grid = w.grid;
+    queries.centers = centers;
+    queries.environment = bool(c.grid);
+    queries.ns = ns;
+    queries.nx = queries.environment ? c.grid->dimensions().x() : 0;
+    queries.ny = queries.environment ? c.grid->dimensions().y() : 0;
+    queries.nz = queries.environment ? c.grid->dimensions().z() : 0;
+    queries.ox = queries.environment ? c.grid->origin().x() : 0.;
+    queries.oy = queries.environment ? c.grid->origin().y() : 0.;
+    queries.oz = queries.environment ? c.grid->origin().z() : 0.;
+    queries.voxel = queries.environment ? c.grid->voxelSize() : 1.;
+    queries.margin = c.margin;
+    queries.smoothing = c.smoothing;
+    const double weight = c.weight;
+    // One team per node: reduce the cost over every query and, for
+    // derivatives, collect the contributing rows. Sorting the few collected
+    // indices keeps the reduction order, and so the results, deterministic.
+    w.timer.start();
+    Kokkos::parallel_for(
+        "collision device residuals",
+        Kokkos::TeamPolicy<Space>(n, Kokkos::AUTO),
+        KOKKOS_LAMBDA(const Team &team) {
+            const int node = team.league_rank();
+            if (derivatives)
+            {
+                Kokkos::single(Kokkos::PerTeam(team),
+                               [&]()
+                               {
+                                   count(node) = 0;
+                               });
+                team.team_barrier();
+            }
+            double sum = 0.;
+            Kokkos::parallel_reduce(
+                Kokkos::TeamThreadRange(team, outputs),
+                [&](int query, double &partial)
                 {
-                    for (int col = 0; col <= nv; ++col)
-                    {
-                        jac(node, row, col) = 0.;
-                    }
-                }
-                double clear = 0., g[3] = {0., 0., 0.};
-                int i = 0, other = 0;
-                const bool env = environment && query < ns;
-                if (env)
-                {
-                    i = query;
-                    const double p[3] = {(centers(node, i, 0) - ox) / voxel,
-                                         (centers(node, i, 1) - oy) / voxel,
-                                         (centers(node, i, 2) - oz) / voxel};
-                    if (!Kokkos::isfinite(p[0]) || !Kokkos::isfinite(p[1]) ||
-                        !Kokkos::isfinite(p[2]) || p[0] < 0 || p[1] < 0 ||
-                        p[2] < 0 || p[0] > nx - 1 || p[1] > ny - 1 ||
-                        p[2] > nz - 1)
+                    Queries::Result r;
+                    if (!queries.evaluate(node, query, r))
                     {
                         Kokkos::atomic_exchange(&error(), 1);
                         return;
                     }
-                    const int dims[3] = {nx, ny, nz};
-                    int lo[3];
-                    double f[3];
-                    for (int a = 0; a < 3; ++a)
+                    partial += r.residual * r.residual;
+                    if (derivatives && r.z > inactive_z)
                     {
-                        lo[a] = int(Kokkos::floor(p[a]));
-                        if (lo[a] > dims[a] - 2)
-                        {
-                            lo[a] = dims[a] - 2;
-                        }
-                        f[a] = p[a] - lo[a];
+                        active(node,
+                               Kokkos::atomic_fetch_add(&count(node), 1)) =
+                            query;
                     }
-                    for (int z = 0; z < 2; ++z)
+                },
+                sum);
+            if (derivatives)
+            {
+                team.team_barrier();
+                Kokkos::Experimental::sort_team(
+                    team,
+                    Kokkos::subview(active, node,
+                                    Kokkos::make_pair(0, count(node))));
+            }
+            Kokkos::single(Kokkos::PerTeam(team),
+                           [&]()
+                           {
+                               result(node, 0) = .5 * weight * sum;
+                           });
+        });
+    stat.queries_ms = w.timer.stop();
+    ++stat.kernel_launches;
+    // Derivatives, one team per node over compacted rows, in tiles that fit
+    // the Jacobian workspace: row geometry, then one (row, joint) item per
+    // owned column block, then the Gauss-Newton gradient and packed Hessian.
+    for (int first = 0; derivatives && first < outputs; first += w.tile)
+    {
+        const int rows = std::min(w.tile, outputs - first);
+        w.timer.start();
+        Kokkos::parallel_for(
+            "collision device tangent derivatives",
+            Kokkos::TeamPolicy<Space>(n, Kokkos::AUTO),
+            KOKKOS_LAMBDA(const Team &team) {
+                const int node = team.league_rank();
+                const int used =
+                    Kokkos::max(0, Kokkos::min(rows, count(node) - first));
+                if (!used && first)
+                {
+                    return;
+                }
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange(team, used),
+                    [&](int row)
                     {
-                        for (int y = 0; y < 2; ++y)
+                        Queries::Result r;
+                        queries.evaluate(node, active(node, first + row), r);
+                        const double e =
+                            Kokkos::exp(r.z >= 0 ? -Kokkos::fmin(r.z, 700.)
+                                                 : Kokkos::fmax(r.z, -700.));
+                        const double scale =
+                            r.z >= 0 ? -1. / (1. + e) : -e / (1. + e);
+                        for (int col = 0; col < nv; ++col)
                         {
-                            for (int x = 0; x < 2; ++x)
+                            jac(node, row, col) = 0.;
+                        }
+                        jac(node, row, nv) = r.residual;
+                        for (int a = 0; a < 3; ++a)
+                        {
+                            jac(node, row, nv + 1 + a) = scale * r.g[a];
+                        }
+                        jac(node, row, nv + 4) = r.i;
+                        jac(node, row, nv + 5) = r.env ? -1 : r.other;
+                    });
+                team.team_barrier();
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange(team, used * (nj - 1)),
+                    [&](int item)
+                    {
+                        const int row = item / (nj - 1),
+                                  joint = 1 + item % (nj - 1);
+                        const auto type = joints(joint).type;
+                        if (type == DeviceRobotModel::Fixed)
+                        {
+                            return;
+                        }
+                        const double g[3] = {jac(node, row, nv + 1),
+                                             jac(node, row, nv + 2),
+                                             jac(node, row, nv + 3)};
+                        const int i = int(jac(node, row, nv + 4)),
+                                  other = int(jac(node, row, nv + 5));
+                        double cols[6] = {0., 0., 0., 0., 0., 0.};
+                        jointColumns(joints, transforms, spheres, centers, node,
+                                     joint, i, g, 1., cols);
+                        if (other >= 0)
+                        {
+                            jointColumns(joints, transforms, spheres, centers,
+                                         node, joint, other, g, -1., cols);
+                        }
+                        const int width =
+                            type == DeviceRobotModel::FreeFlyer ? 6 : 1;
+                        for (int col = 0; col < width; ++col)
+                        {
+                            jac(node, row, joints(joint).v + col) = cols[col];
+                        }
+                    });
+                team.team_barrier();
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange(team, nv + packed),
+                    [&](int index)
+                    {
+                        const int entry = 1 + index;
+                        int a = nv, b = nv;
+                        if (entry <= nv)
+                        {
+                            a = entry - 1;
+                        }
+                        else
+                        {
+                            int k = entry - 1 - nv;
+                            a = 0;
+                            while (k >= nv - a)
                             {
-                                const double wx = x ? f[0] : 1 - f[0],
-                                             wy = y ? f[1] : 1 - f[1],
-                                             wz = z ? f[2] : 1 - f[2];
-                                const double v = grid(
-                                    (std::size_t(lo[2] + z) * ny + lo[1] + y) *
-                                        nx +
-                                    lo[0] + x);
-                                clear += wx * wy * wz * v;
-                                g[0] += (x ? 1. : -1.) * wy * wz * v / voxel;
-                                g[1] += (y ? 1. : -1.) * wx * wz * v / voxel;
-                                g[2] += (z ? 1. : -1.) * wx * wy * v / voxel;
+                                k -= nv - a;
+                                ++a;
                             }
+                            b = a + k;
                         }
-                    }
-                    clear -= spheres(i).radius;
-                }
-                else
-                {
-                    const int pair = query - (environment ? ns : 0);
-                    i = pairs(pair, 0);
-                    other = pairs(pair, 1);
-                    double norm = 1e-24;
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        g[a] = centers(node, i, a) - centers(node, other, a);
-                        norm += g[a] * g[a];
-                    }
-                    const double length = Kokkos::sqrt(norm);
-                    clear = length - spheres(i).radius - spheres(other).radius;
-                    for (int a = 0; a < 3; ++a)
-                    {
-                        g[a] /= length;
-                    }
-                }
-                const double z = (margin - clear) / smoothing;
-                const double residual = smoothing *
-                    (z > 40 ? z
-                            : (z < -40 ? Kokkos::exp(z)
-                                       : Kokkos::log1p(Kokkos::exp(z))));
-                if (!Kokkos::isfinite(residual))
-                {
-                    Kokkos::atomic_exchange(&error(), 1);
-                    return;
-                }
-                if (!derivatives)
-                {
-                    Kokkos::atomic_add(&result(node, 0),
-                                       .5 * weight * residual * residual);
-                    return;
-                }
-                const double e = Kokkos::exp(z >= 0 ? -Kokkos::fmin(z, 700.)
-                                                    : Kokkos::fmax(z, -700.));
-                const double scale = z >= 0 ? -1. / (1. + e) : -e / (1. + e);
-                for (int a = 0; a < 3; ++a)
-                {
-                    g[a] *= scale;
-                }
-                jac(node, row, nv) = residual;
-                project(joints, transforms, spheres, centers, jac, node, row, i,
-                        g, 1.);
-                if (!env)
-                {
-                    project(joints, transforms, spheres, centers, jac, node,
-                            row, other, g, -1.);
-                }
-            });
-        stat.queries_ms += w.timer.stop();
-        ++stat.kernel_launches;
-        if (derivatives)
-        {
-            w.timer.start();
-            Kokkos::parallel_for(
-                "collision device Gauss Newton reduction",
-                Kokkos::RangePolicy<Space>(0, n * (1 + nv + packed)),
-                KOKKOS_LAMBDA(int index) {
-                    const int columns = 1 + nv + packed, node = index / columns,
-                              entry = index % columns;
-                    int a = nv, b = nv;
-                    double scale = weight;
-                    if (!entry)
-                    {
-                        scale *= .5;
-                    }
-                    else if (entry <= nv)
-                    {
-                        a = entry - 1;
-                    }
-                    else
-                    {
-                        int k = entry - 1 - nv;
-                        a = 0;
-                        while (k >= nv - a)
+                        double sum = 0.;
+                        for (int row = 0; row < used; ++row)
                         {
-                            k -= nv - a;
-                            ++a;
+                            sum += jac(node, row, a) * jac(node, row, b);
                         }
-                        b = a + k;
-                    }
-                    double sum = 0.;
-                    for (int row = 0; row < rows; ++row)
-                    {
-                        sum += jac(node, row, a) * jac(node, row, b);
-                    }
-                    result(node, entry) += scale * sum;
-                });
-            stat.accumulation_ms += w.timer.stop();
-            ++stat.kernel_launches;
-        }
+                        result(node, entry) =
+                            (first ? result(node, entry) : 0.) + weight * sum;
+                    });
+            });
+        stat.accumulation_ms += w.timer.stop();
+        ++stat.kernel_launches;
     }
     w.timer.start();
     Kokkos::deep_copy(active_host_result, active_result);
@@ -852,7 +1018,7 @@ void DeviceCollisionCost::prepare(ilqr::MatrixInput states, bool derivatives)
     stat.nodes = n;
     stat.value_batches = derivatives ? 0 : 1;
     stat.derivative_batches = derivatives ? 1 : 0;
-    stat.sdf_queries = environment ? std::uint64_t(n) * ns : 0;
+    stat.sdf_queries = c.grid ? std::uint64_t(n) * ns : 0;
     stat.self_queries = std::uint64_t(n) * c.pairs.size();
     stat.upload_bytes = std::uint64_t(n) * nq * sizeof(double);
     stat.download_bytes = std::uint64_t(n) *

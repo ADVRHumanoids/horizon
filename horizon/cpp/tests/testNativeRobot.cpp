@@ -427,3 +427,53 @@ TEST(NativeRobot, VectorSpaceJointsHaveIdentityCoordinates)
     robot.space->integrate(robot.q, dv, out);
     EXPECT_DOUBLE_EQ(out[7], robot.q[7] + dv[6]);
 }
+
+TEST(NativeRobot, JointBlockRetractionHessianMatchesGenericDifferences)
+{
+    // Forwards everything except retractionHessian, which stays generic.
+    struct Generic final : StateSpace
+    {
+        std::shared_ptr<PinocchioConfiguration> space;
+        int stateSize() const override { return space->stateSize(); }
+        int tangentSize() const override { return space->tangentSize(); }
+        void neutral(VectorOutput x) const override { space->neutral(x); }
+        void integrate(Input x, Input dx, VectorOutput out) const override
+        {
+            space->integrate(x, dx, out);
+        }
+        void difference(Input a, Input b, VectorOutput out) const override
+        {
+            space->difference(a, b, out);
+        }
+    };
+    auto model = std::make_shared<pin::Model>();
+    pin::JointModelComposite composite;
+    composite.addJoint(pin::JointModelFreeFlyer());
+    composite.addJoint(pin::JointModelRY());
+    auto root = model->addJoint(0, composite, pin::SE3::Identity(), "root");
+    auto planar = model->addJoint(root, pin::JointModelPlanar(),
+                                  pin::SE3::Identity(), "planar");
+    auto revolute = model->addJoint(planar, pin::JointModelRX(),
+                                    pin::SE3::Identity(), "revolute");
+    auto continuous = model->addJoint(revolute, pin::JointModelRUBZ(),
+                                      pin::SE3::Identity(), "continuous");
+    model->addJoint(continuous, pin::JointModelSpherical(),
+                    pin::SE3::Identity(), "spherical");
+    Generic generic;
+    generic.space = std::make_shared<PinocchioConfiguration>(model);
+    const Vector q = pin::integrate(*model, pin::neutral(*model),
+                                    Vector::LinSpaced(model->nv, -.2, .3));
+    const Vector w = Vector::LinSpaced(model->nq, 1.5, -.7);
+    Matrix expected(model->nv, model->nv), actual(model->nv, model->nv);
+    generic.retractionHessian(q, w, expected);
+    generic.space->retractionHessian(q, w, actual);
+    EXPECT_LT((actual - expected).cwiseAbs().maxCoeff(), 1e-6);
+
+    // Weights on vector-space coordinates only: exactly zero curvature.
+    Vector linear = Vector::Zero(model->nq);
+    const auto &joint = model->joints[revolute];
+    linear[joint.idx_q()] = 3.;
+    actual.setConstant(1.);
+    generic.space->retractionHessian(q, linear, actual);
+    EXPECT_TRUE(actual.isZero(0));
+}

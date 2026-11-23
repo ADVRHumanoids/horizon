@@ -252,7 +252,8 @@ TEST(DeviceCollision, TiledPairAccumulationMatchesSingleNodeAndValuePass)
     const Vector g = batch.gradient(0), h = batch.packedHessian(0);
     Matrix trajectory = state.replicate(1, 257);
     batch.prepare(trajectory, true);
-    // The 64 MiB limit applies to residual/Jacobian scratch. Geometry,
+    // The 64 MiB limit applies to row compaction and residual/Jacobian
+    // scratch. Geometry,
     // transforms, configurations and packed outputs account for another 1.1
     // MiB.
     EXPECT_LT(batch.statistics().device_bytes, 66u * 1024u * 1024u);
