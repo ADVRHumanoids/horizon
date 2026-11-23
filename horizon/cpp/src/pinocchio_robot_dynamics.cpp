@@ -26,6 +26,7 @@ void PinocchioRobotFunction::Impl::evaluateDynamics(ilqr::Input z,
                               z.segment(model.nq + model.nv, model.nv));
         return;
     case Q::ForwardDynamics:
+        ++counters.aba_values;
         out = pinocchio::aba(model, data(), q, z.segment(model.nq, model.nv),
                              z.tail(model.nv));
         return;
@@ -68,7 +69,8 @@ void PinocchioRobotFunction::Impl::evaluateDynamics(ilqr::Input z,
         : zero;
     if (quantity == Q::CentroidalMomentum || quantity == Q::CentroidalDynamics)
     {
-        pinocchio::computeCentroidalMomentumTimeVariation(model, data(), q, v, a);
+        pinocchio::computeCentroidalMomentumTimeVariation(model, data(), q, v,
+                                                          a);
         out.head<6>() = data().hg.toVector();
         if (quantity == Q::CentroidalDynamics)
         {
@@ -116,13 +118,14 @@ void PinocchioRobotFunction::Impl::jacobianDynamics(ilqr::Input z,
     }
     if (quantity == Q::ForwardDynamics)
     {
+        ++counters.aba_derivatives;
         pinocchio::computeABADerivatives(
             model, data(), q, z.segment(model.nq, model.nv), z.tail(model.nv));
-        ilqr::Matrix inverse = data().Minv;
-        detail::symmetric(inverse);
+
         jac.leftCols(model.nv) = data().ddq_dq;
         jac.middleCols(model.nv, model.nv) = data().ddq_dv;
-        jac.rightCols(model.nv) = inverse;
+        auto inverse = jac.rightCols(model.nv);
+        inverse = data().Minv.selfadjointView<Eigen::Upper>();
         return;
     }
     if (quantity == Q::InverseDynamics || quantity == Q::NonlinearEffects ||
@@ -164,7 +167,8 @@ void PinocchioRobotFunction::Impl::jacobianDynamics(ilqr::Input z,
             for (int k = 0; k < model.nv; ++k)
             {
                 basis[k] = 1;
-                pinocchio::computeRNEADerivatives(model, data(), q, zero, basis);
+                pinocchio::computeRNEADerivatives(model, data(), q, zero,
+                                                  basis);
                 jac.middleRows(k * model.nv, model.nv) =
                     data().dtau_dq - gravity_q;
                 basis[k] = 0;
@@ -184,7 +188,8 @@ void PinocchioRobotFunction::Impl::jacobianDynamics(ilqr::Input z,
     }
     if (quantity == Q::PotentialEnergy)
     {
-        jac = pinocchio::computeGeneralizedGravity(model, data(), q).transpose();
+        jac =
+            pinocchio::computeGeneralizedGravity(model, data(), q).transpose();
         return;
     }
     Eigen::Matrix<double, 6, Eigen::Dynamic>

@@ -1,7 +1,7 @@
 // Controlled reference for tools/probe_curobo_v2.py (same q and SDF samples).
 #include "horizon/device_collision.h"
+#include "horizon/kokkos_runtime.h"
 #include "horizon/pinocchio_collision.h"
-#include <Kokkos_Core.hpp>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -39,7 +39,7 @@ int main(int argc, char **argv)
             throw std::invalid_argument(
                 "usage: benchmarkCollisionPass REFERENCE_DIRECTORY");
         }
-        Kokkos::ScopeGuard runtime;
+        horizon::collision::KokkosRuntime runtime;
         const std::filesystem::path directory(argv[1]);
         const auto input =
             YAML::LoadFile((directory / "manifest.json").string());

@@ -82,7 +82,8 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
          std::shared_ptr<const PinocchioConfiguration> space,
          std::vector<ContactSpec> contacts, ilqr::Matrix actuation,
          bool inverse, std::shared_ptr<PinocchioModelWorkspace> workspace)
-        : PinocchioRobotImplBase(std::move(model), std::move(space), std::move(workspace)),
+        : PinocchioRobotImplBase(std::move(model), std::move(space),
+                                 std::move(workspace)),
           contacts(std::move(contacts)), actuation(std::move(actuation)),
           inverse(inverse), nc(contactSize(this->contacts))
     {
@@ -141,6 +142,7 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
         K.topLeftCorner(model.nv, model.nv) = M;
         K.topRightCorner(model.nv, nc) = -J.transpose();
         K.bottomLeftCorner(nc, model.nv) = J;
+        ++counters.contact_kkt_factorizations;
         factor.compute(K);
         factor.setThreshold(1e-12);
         if (!factor.isInvertible())
@@ -184,6 +186,10 @@ void PinocchioContactDynamics::setEvaluationContext(
 {
     _impl->setEvaluationContext(context);
 }
+const NativeDynamicsCounters &PinocchioContactDynamics::dynamicsCounters() const
+{
+    return _impl->counters;
+}
 void PinocchioContactDynamics::evaluateImpl(ilqr::Input z,
                                             ilqr::VectorOutput out)
 {
@@ -210,18 +216,40 @@ void PinocchioContactDynamics::tangentJacobian(ilqr::Input z,
     auto &w = *_impl;
     w.prepare(z);
     w.workspace->invalidate();
+    const auto v = z.segment(w.model.nq, w.model.nv);
+    if (w.inverse)
+    {
+        w.constraints(v);
+    }
+    else
+    {
+        w.solve(v, z.tail(w.actuation.cols()));
+    }
+    linearizeFromNominal(z, jac);
+}
+void PinocchioContactDynamics::valueAndTangentJacobian(ilqr::Input z,
+                                                       ilqr::VectorOutput value,
+                                                       ilqr::MatrixOutput jac)
+{
+    // evaluateImpl prepares and factors exactly one nominal system. The
+    // derivative below reuses its solution and factorization within this call.
+    evaluateImpl(z, value);
+    linearizeFromNominal(z, jac);
+}
+void PinocchioContactDynamics::linearizeFromNominal(ilqr::Input z,
+                                                    ilqr::MatrixOutput jac)
+{
+    auto &w = *_impl;
     const int nv = w.model.nv;
     const ilqr::Vector v = z.segment(w.model.nq, nv);
     ilqr::Vector a(nv), force(w.nc);
     if (w.inverse)
     {
-        w.constraints(v);
         a = z.segment(w.model.nq + nv, nv);
         force = z.tail(w.nc);
     }
     else
     {
-        w.solve(v, z.tail(w.actuation.cols()));
         a = w.solution.head(nv);
         force = w.solution.tail(w.nc);
     }
@@ -241,7 +269,8 @@ void PinocchioContactDynamics::tangentJacobian(ilqr::Input z,
         Eigen::Vector3d local_torque = Eigen::Vector3d::Zero();
         if (w.contacts[index].dimension == 6)
         {
-            local_torque = rotation.transpose() * force.segment<3>(force_offset + 3);
+            local_torque =
+                rotation.transpose() * force.segment<3>(force_offset + 3);
         }
         external_forces[placement.parent] += placement.placement.act(
             pinocchio::Force(local_force, local_torque));
@@ -258,7 +287,7 @@ void PinocchioContactDynamics::tangentJacobian(ilqr::Input z,
     w.data().dtau_dv.setZero();
     w.data().M.setZero();
     pinocchio::computeRNEADerivatives(w.model, w.data(), w.q, v, a,
-                                     external_forces);
+                                      external_forces);
     ilqr::Matrix torque_q = w.data().dtau_dq, torque_v = w.data().dtau_dv,
                  M = w.data().M;
     detail::symmetric(M);
@@ -277,7 +306,8 @@ void PinocchioContactDynamics::tangentJacobian(ilqr::Input z,
     rhs.topLeftCorner(nv, nv) = -torque_q;
     rhs.block(0, nv, nv, nv) = -torque_v;
     rhs.topRightCorner(nv, w.actuation.cols()) = w.actuation;
-    pinocchio::computeForwardKinematicsDerivatives(w.model, w.data(), w.q, v, a);
+    pinocchio::computeForwardKinematicsDerivatives(w.model, w.data(), w.q, v,
+                                                   a);
     pinocchio::updateFramePlacements(w.model, w.data());
     int offset = 0;
     for (std::size_t i = 0; i < w.contacts.size(); ++i)

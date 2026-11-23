@@ -25,7 +25,12 @@ class KyonCollisionExampleTest(unittest.TestCase):
                        "--warmup", "0", "--output", temporary]
             if os.environ.get("KYON_URDF"):
                 command += ["--urdf", os.environ["KYON_URDF"]]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+            # This integration test validates collision profiling counters;
+            # ordinary wall-time runs leave that instrumentation disabled.
+            environment = os.environ.copy()
+            environment["HORIZON_BENCH_INSTRUMENT"] = "1"
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=180, env=environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             manifest = json.loads((output / "results.json").read_text())
             self.assertEqual([c["mode"] for c in manifest["cases"]], ["off", "on"])

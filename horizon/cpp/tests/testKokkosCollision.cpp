@@ -1,7 +1,7 @@
 #include "horizon/kokkos_collision.h"
+#include "horizon/kokkos_runtime.h"
 #include "ilqr/casadi_function.h"
 #include "ilqr/ilqr.h"
-#include <Kokkos_Core.hpp>
 #include <cmath>
 #include <gtest/gtest.h>
 
@@ -261,7 +261,6 @@ TEST(KokkosCollision, FullSolveMatchesScalarWithNodeWorkers)
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
-    Kokkos::ScopeGuard runtime(
-        Kokkos::InitializationSettings().set_num_threads(2));
+    horizon::collision::KokkosRuntime runtime(2);
     return RUN_ALL_TESTS();
 }

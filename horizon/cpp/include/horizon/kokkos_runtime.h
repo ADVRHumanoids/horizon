@@ -9,6 +9,7 @@ class KokkosRuntime
 {
   public:
     KokkosRuntime();
+    explicit KokkosRuntime(int num_threads);
     ~KokkosRuntime();
     KokkosRuntime(const KokkosRuntime &) = delete;
     KokkosRuntime &operator=(const KokkosRuntime &) = delete;

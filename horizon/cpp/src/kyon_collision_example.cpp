@@ -56,6 +56,8 @@ int main(int argc, char **argv)
         horizon::IterativeLQR solver(
             manager, "dynamics", N,
             {{"ilqr.n_threads", threads},
+             {"ilqr.globalization", std::string("legacy")},
+             {"ilqr.compatibility_diagnostics", std::string("off")},
              {"ilqr.constr_decomp_type", std::string("svd")},
              {"ilqr.huu_reg", damping / N},
              {"ilqr.kkt_decomp_type", decomposition},

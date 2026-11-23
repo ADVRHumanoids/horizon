@@ -1,0 +1,200 @@
+{
+  "legacy_fixture": {
+    "baseline": {
+      "calls": 47337,
+      "requested_bytes": 8872579,
+      "peak_live_bytes": 1590720,
+      "snapshots": [
+        {
+          "label": "workspace_ready",
+          "calls": 10833,
+          "requested_bytes": 931945,
+          "live_bytes": 446536,
+          "peak_live_bytes": 446992
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 13837,
+          "requested_bytes": 1346113,
+          "live_bytes": 583424,
+          "peak_live_bytes": 583424
+        },
+        {
+          "label": "workspace_ready",
+          "calls": 22181,
+          "requested_bytes": 2011125,
+          "live_bytes": 451112,
+          "peak_live_bytes": 583424
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 24902,
+          "requested_bytes": 4569860,
+          "live_bytes": 1494688,
+          "peak_live_bytes": 1590720
+        },
+        {
+          "label": "workspace_ready",
+          "calls": 33254,
+          "requested_bytes": 5235712,
+          "live_bytes": 452032,
+          "peak_live_bytes": 1590720
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 36254,
+          "requested_bytes": 5645712,
+          "live_bytes": 584752,
+          "peak_live_bytes": 1590720
+        },
+        {
+          "label": "workspace_ready",
+          "calls": 44604,
+          "requested_bytes": 6310860,
+          "live_bytes": 452376,
+          "peak_live_bytes": 1590720
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 47327,
+          "requested_bytes": 8869699,
+          "live_bytes": 1493712,
+          "peak_live_bytes": 1590720
+        }
+      ]
+    },
+    "updated": {
+      "calls": 47900,
+      "requested_bytes": 8819051,
+      "peak_live_bytes": 1607280,
+      "snapshots": [
+        {
+          "label": "workspace_ready",
+          "calls": 11024,
+          "requested_bytes": 945532,
+          "live_bytes": 449840,
+          "peak_live_bytes": 450296
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 13983,
+          "requested_bytes": 1333112,
+          "live_bytes": 600048,
+          "peak_live_bytes": 600048
+        },
+        {
+          "label": "workspace_ready",
+          "calls": 22509,
+          "requested_bytes": 2011099,
+          "live_bytes": 454320,
+          "peak_live_bytes": 600048
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 25185,
+          "requested_bytes": 4543246,
+          "live_bytes": 1511248,
+          "peak_live_bytes": 1607280
+        },
+        {
+          "label": "workspace_ready",
+          "calls": 33719,
+          "requested_bytes": 5222073,
+          "live_bytes": 455528,
+          "peak_live_bytes": 1607280
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 36676,
+          "requested_bytes": 5605589,
+          "live_bytes": 601672,
+          "peak_live_bytes": 1607280
+        },
+        {
+          "label": "workspace_ready",
+          "calls": 45208,
+          "requested_bytes": 6283712,
+          "live_bytes": 455464,
+          "peak_live_bytes": 1607280
+        },
+        {
+          "label": "workspace_after_solve",
+          "calls": 47890,
+          "requested_bytes": 8816171,
+          "live_bytes": 1510328,
+          "peak_live_bytes": 1607280
+        }
+      ]
+    }
+  },
+  "kyon_C1_T0": {
+    "baseline": {
+      "calls": 1210183,
+      "requested_bytes": 11401697262,
+      "peak_live_bytes": 9035376896,
+      "snapshots": []
+    },
+    "updated": {
+      "calls": 1048965,
+      "requested_bytes": 11397326942,
+      "peak_live_bytes": 9035454696,
+      "snapshots": []
+    }
+  },
+  "kyon_C0_T0": {
+    "baseline": {
+      "calls": 235147,
+      "requested_bytes": 237064848,
+      "peak_live_bytes": 119848664,
+      "snapshots": []
+    },
+    "updated": {
+      "calls": 214823,
+      "requested_bytes": 236615560,
+      "peak_live_bytes": 119877456,
+      "snapshots": []
+    }
+  },
+  "spot": {
+    "baseline": {
+      "calls": 1446100,
+      "requested_bytes": 3028305847,
+      "peak_live_bytes": 117899360,
+      "snapshots": []
+    },
+    "updated": {
+      "calls": 1474293,
+      "requested_bytes": 3031016424,
+      "peak_live_bytes": 117885832,
+      "snapshots": []
+    }
+  },
+  "kyon_C1_T2": {
+    "baseline": {
+      "calls": 1199431,
+      "requested_bytes": 9703236838,
+      "peak_live_bytes": 9035101040,
+      "snapshots": []
+    },
+    "updated": {
+      "calls": 1049001,
+      "requested_bytes": 11397329238,
+      "peak_live_bytes": 9036086256,
+      "snapshots": []
+    }
+  },
+  "kyon_C0_T2": {
+    "baseline": {
+      "calls": 235175,
+      "requested_bytes": 237066728,
+      "peak_live_bytes": 119849936,
+      "snapshots": []
+    },
+    "updated": {
+      "calls": 214849,
+      "requested_bytes": 236617336,
+      "peak_live_bytes": 119878672,
+      "snapshots": []
+    }
+  }
+}

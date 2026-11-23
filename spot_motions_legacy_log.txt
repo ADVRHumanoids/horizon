@@ -1,0 +1,126 @@
+***********************00 al=0.0e+00  reg=0.0e+00  rho=0.0e+00  m=6.214e+06  f=1.815e+03  df=3.414e+01  mu_f=1.6e+05  mu_c=1.1e+05  mu_b=0.0e+00  du=1.097e+03  con=5.501e+01  bound=0.000e+00  gap=0.000e+00 
+00 al=5.0e-01  reg=0.0e+00  rho=0.0e+00  m=4.653e+06  f=2.607e+03  df=3.414e+01  mu_f=1.6e+05  mu_c=1.1e+05  mu_b=0.0e+00  du=1.097e+03  con=4.118e+01  bound=0.000e+00  gap=1.191e-03 
+01 al=5.0e-01  reg=0.0e+00  rho=0.0e+00  m=1.769e+07  f=3.216e+03  df=1.365e+03  mu_f=7.0e+05  mu_c=7.0e+05  mu_b=0.0e+00  du=6.675e+02  con=2.539e+01  bound=0.000e+00  gap=3.731e-03 
+02 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=9.993e+06  f=4.237e+03  df=6.114e+02  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=3.740e+02  con=9.768e+00  bound=0.000e+00  gap=2.619e-03 
+03 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=5.254e+06  f=3.876e+03  df=-6.316e+02  mu_f=1.3e+06  mu_c=1.3e+06  mu_b=0.0e+00  du=3.000e+02  con=4.135e+00  bound=0.000e+00  gap=7.542e-04 
+04 al=5.0e-01  reg=0.0e+00  rho=0.0e+00  m=2.790e+06  f=3.530e+03  df=-9.862e+02  mu_f=9.1e+05  mu_c=9.1e+05  mu_b=0.0e+00  du=3.409e+02  con=3.070e+00  bound=0.000e+00  gap=1.000e-03 
+05 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=1.296e+06  f=3.793e+03  df=1.711e+02  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=1.452e+02  con=1.269e+00  bound=0.000e+00  gap=2.096e-04 
+06 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=1.099e+06  f=3.740e+03  df=-1.301e+02  mu_f=9.8e+05  mu_c=9.8e+05  mu_b=0.0e+00  du=1.115e+02  con=1.118e+00  bound=0.000e+00  gap=3.906e-04 
+07 al=2.5e-01  reg=0.0e+00  rho=0.0e+00  m=9.239e+05  f=3.653e+03  df=-4.171e+02  mu_f=9.4e+05  mu_c=9.4e+05  mu_b=0.0e+00  du=2.729e+02  con=9.780e-01  bound=0.000e+00  gap=3.358e-04 
+08 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=3.822e+05  f=3.782e+03  df=1.024e+02  mu_f=9.7e+05  mu_c=9.8e+05  mu_b=0.0e+00  du=6.526e+01  con=3.878e-01  bound=0.000e+00  gap=7.712e-05 
+09 al=2.5e-01  reg=0.0e+00  rho=0.0e+00  m=1.635e+06  f=3.766e+03  df=-7.947e+01  mu_f=4.9e+06  mu_c=4.9e+06  mu_b=0.0e+00  du=1.333e+02  con=3.336e-01  bound=0.000e+00  gap=6.944e-05 
+10 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=1.761e+05  f=3.788e+03  df=9.685e+00  mu_f=9.7e+05  mu_c=9.8e+05  mu_b=0.0e+00  du=6.999e+01  con=1.761e-01  bound=0.000e+00  gap=4.719e-05 
+11 al=5.0e-01  reg=0.0e+00  rho=0.0e+00  m=1.773e+05  f=3.772e+03  df=-4.757e+01  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=8.749e+01  con=1.732e-01  bound=0.000e+00  gap=5.312e-05 
+12 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=1.066e+05  f=3.790e+03  df=7.851e+00  mu_f=9.8e+05  mu_c=9.8e+05  mu_b=0.0e+00  du=7.905e+01  con=1.046e-01  bound=0.000e+00  gap=2.260e-05 
+13 al=2.5e-01  reg=0.0e+00  rho=0.0e+00  m=9.565e+04  f=3.784e+03  df=-3.146e+01  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=7.102e+01  con=9.155e-02  bound=0.000e+00  gap=2.115e-05 
+14 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=3.009e+04  f=3.794e+03  df=8.359e+00  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=2.757e+01  con=2.633e-02  bound=0.000e+00  gap=5.632e-06 
+15 al=2.5e-01  reg=0.0e+00  rho=0.0e+00  m=2.623e+04  f=3.793e+03  df=-7.265e+00  mu_f=9.9e+05  mu_c=9.9e+05  mu_b=0.0e+00  du=3.593e+01  con=2.263e-02  bound=0.000e+00  gap=5.197e-06 
+16 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=9.471e+03  f=3.795e+03  df=1.714e+00  mu_f=9.9e+05  mu_c=1.0e+06  mu_b=0.0e+00  du=1.110e+01  con=5.693e-03  bound=0.000e+00  gap=1.284e-06 
+17 al=2.5e-01  reg=0.0e+00  rho=0.0e+00  m=9.141e+03  f=3.794e+03  df=-2.500e+00  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=1.913e+01  con=5.336e-03  bound=0.000e+00  gap=1.240e-06 
+18 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=5.233e+03  f=3.795e+03  df=6.326e-01  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=4.603e+00  con=1.438e-03  bound=0.000e+00  gap=3.528e-07 
+19 al=2.5e-01  reg=0.0e+00  rho=0.0e+00  m=5.130e+03  f=3.795e+03  df=-5.543e-01  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=8.827e+00  con=1.338e-03  bound=0.000e+00  gap=3.281e-07 
+20 al=1.0e+00  reg=0.0e+00  rho=0.0e+00  m=4.143e+03  f=3.795e+03  df=1.346e-01  mu_f=1.0e+06  mu_c=1.0e+06  mu_b=0.0e+00  du=2.271e+00  con=3.480e-04  bound=0.000e+00  gap=1.049e-07 
+21 al=2.5e-01  reg=0.0e+00  rho=0.0e+0*
+timings (inner):
+backward_pass                                              163.11644608695653 us
+call_F_RK                                                  1.45121375 us
+call_accumulate_dfl_cost_final_grad_hess                   0.3704782608695652 us
+call_accumulate_dfl_cost_grad_hess                         0.20221391304347824 us
+call_accumulate_final_nominal_pos_joints_grad_hess         0.5122608695652173 us
+call_accumulate_lf_foot_fn_grad_hess                       0.18991739130434784 us
+call_accumulate_lh_foot_fn_grad_hess                       0.14403565217391304 us
+call_accumulate_min_force_lf_foot_grad_hess                0.18132347826086956 us
+call_accumulate_min_force_lh_foot_grad_hess                0.16113913043478262 us
+call_accumulate_min_force_rf_foot_grad_hess                0.19987217391304346 us
+call_accumulate_min_force_rh_foot_grad_hess                0.16054608695652173 us
+call_accumulate_min_q_dot_grad_hess                        0.25909718670076726 us
+call_accumulate_rf_foot_fn_grad_hess                       0.158 us
+call_accumulate_rh_foot_fn_grad_hess                       0.15964086956521742 us
+call_df                                                    7.173714782608696 us
+call_dfl_cost_final_grad                                   0.5960869565217392 us
+call_dfl_cost_final                                        0.40800000000000003 us
+call_dfl_cost_grad                                         0.34485391304347823 us
+call_dfl_cost                                              0.23817170731707318 us
+call_dynamic_feasibility                                   7.996090000000001 us
+call_dynamic_feasibility_jac                               60.475626086956524 us
+call_final_nominal_pos_base                                0.28278125 us
+call_final_nominal_pos_base_jac                            0.509 us
+call_final_nominal_pos_joints_grad                         0.5220434782608695 us
+call_final_nominal_pos_joints                              0.38553658536585367 us
+call_final_velocity                                        0.486984375 us
+call_final_velocity_jac                                    0.513695652173913 us
+call_lf_foot_fn_grad                                       0.28538782608695656 us
+call_lf_foot_fn                                            0.15147414634146344 us
+call_lf_foot_vel                                           0.89761640625 us
+call_lf_foot_vel_jac                                       3.4735391304347827 us
+call_lh_foot_fn_grad                                       0.22536000000000003 us
+call_lh_foot_fn                                            0.15137170731707317 us
+call_lh_foot_vel                                           0.676739453125 us
+call_lh_foot_vel_jac                                       2.3829771739130434 us
+call_min_force_lf_foot_grad                                0.28091565217391307 us
+call_min_force_lf_foot                                     0.14404926829268294 us
+call_min_force_lh_foot_grad                                0.21322347826086957 us
+call_min_force_lh_foot                                     0.1415531707317073 us
+call_min_force_rf_foot_grad                                0.2141695652173913 us
+call_min_force_rf_foot                                     0.14767756097560975 us
+call_min_force_rh_foot_grad                                0.21025043478260871 us
+call_min_force_rh_foot                                     0.14340585365853656 us
+call_min_q_dot_grad                                        0.302766410912191 us
+call_min_q_dot                                             0.21295791487326637 us
+call_rf_foot_fn_grad                                       0.21081304347826088 us
+call_rf_foot_fn                                            0.14881756097560978 us
+call_rf_foot_vel                                           0.580227734375 us
+call_rf_foot_vel_jac                                       1.9520956521739132 us
+call_rh_foot_fn_grad                                       0.20894608695652175 us
+call_rh_foot_fn                                            0.14690829268292685 us
+call_rh_foot_vel                                           0.5365296875000001 us
+call_rh_foot_vel_jac                                       1.7314565217391304 us
+compute_defect                                             1.6975780487804877 us
+constraint_decomp                                          12.923055652173915 us
+constraint_prepare                                         12.07278956521739 us
+constraint_upd_to_go                                       6.9674817391304344 us
+csc_to_matrix_F_RK                                         0.110766875 us
+csc_to_matrix_accu_dfl_cost_final_grad_hess                0.4258695652173914 us
+csc_to_matrix_accu_dfl_cost_grad_hess                      0.40683652173913043 us
+csc_to_matrix_accu_final_nominal_pos_joints_grad_hess      0.31630434782608696 us
+csc_to_matrix_accu_lf_foot_fn_grad_hess                    0.22325478260869563 us
+csc_to_matrix_accu_lh_foot_fn_grad_hess                    0.21008782608695653 us
+csc_to_matrix_accu_min_force_lf_foot_grad_hess             0.20897913043478264 us
+csc_to_matrix_accu_min_force_lh_foot_grad_hess             0.20666956521739133 us
+csc_to_matrix_accu_min_force_rf_foot_grad_hess             0.22014 us
+csc_to_matrix_accu_min_force_rh_foot_grad_hess             0.20773739130434785 us
+csc_to_matrix_accu_min_q_dot_grad_hess                     0.33547399829497015 us
+csc_to_matrix_accu_rf_foot_fn_grad_hess                    0.25526608695652175 us
+csc_to_matrix_accu_rh_foot_fn_grad_hess                    0.26451652173913043 us
+csc_to_matrix_df                                           3.1030408695652176 us
+csc_to_matrix_dfl_cost_final_grad                          0.15169565217391304 us
+csc_to_matrix_dfl_cost_final                               0.16102439024390244 us
+csc_to_matrix_dfl_cost_grad                                0.2179373913043478 us
+csc_to_matrix_dfl_cost                                     0.13062731707317074 us
+csc_to_matrix_dynamic_feasibility                          0.132298125 us
+csc_to_matrix_dynamic_feasibility_jac                      1.189002608695652 us
+csc_to_matrix_final_nominal_pos_base                       0.10920312500000001 us
+csc_to_matrix_final_nominal_pos_base_jac                   0.8049130434782608 us
+csc_to_matrix_final_nominal_pos_joints_grad                0.1899565217391304 us
+csc_to_matrix_final_nominal_pos_joints                     0.11729268292682928 us
+csc_to_matrix_final_velocity                               0.16640625 us
+csc_to_matrix_final_velocity_jac                           1.5280869565217392 us
+csc_to_matrix_lf_foot_fn_grad                              0.19379739130434784 us
+csc_to_matrix_lf_foot_fn                                   0.12160000000000001 us
+csc_to_matrix_lf_foot_vel                                  0.09310898437500001 us
+csc_to_matrix_lf_foot_vel_jac                              0.7342489130434783 us
+csc_to_matrix_lh_foot_fn_grad                              0.19307478260869568 us
+csc_to_matrix_lh_foot_fn                                   0.11237853658536587 us
+csc_to_matrix_lh_foot_vel                                  0.093091015625 us
+csc_to_matrix_lh_foot_vel_jac                              0.6992815217391304 us
+csc_to_matrix_min_force_lf_foot_grad                       0.18216608695652176 us
+csc_to_matrix_min_force_lf_foot                            0.09377170731707318 us
+csc_to_matrix_min_force_lh_foot_grad                       0.18460173913043482 us
+csc_to_matrix_min_force_lh_foot                            0.09971658536585365 us
+csc_to_matrix_min_force_rf_foot_grad                       0.18458260869565218 us
+csc_to_matrix_min_force_rf_foot                            0.11801170731707318 us
+csc_to_matrix_min_force_rh_foot_grad                       0.17244173913043478 us
+csc_to_matrix_min_force_rh_foot                            0.0979019512195122 us
+csc_to_matrix_min_q_dot_grad                               0.22080221653878945 us
+csc_to_matrix_min_q_dot                                    0.12488570062171209 us
+csc_to_matrix_rf_foot_fn_grad                              0.18645391304347828 us

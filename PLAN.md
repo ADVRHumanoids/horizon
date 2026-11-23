@@ -4,7 +4,32 @@
 
 Make tangent coordinates the primary derivative representation throughout iLQR. Native functions and dynamics should supply local derivatives directly; CasADi functions should be differentiated in perturbation coordinates. Avoid converting these derivatives to ambient coordinates and back. Continue storing trajectories in their existing state representation, including quaternion coordinates, and preserve the existing mathematical problem and support for infeasible shooting trajectories.
 
-### 1. Solver-facing tangent contracts
+### Completed architecture
+
+The tangent contracts, native tangent-output dynamics, CasADi perturbation derivatives, mixed-graph propagation, structured defect solves, and initial correctness coverage are implemented. Continue this architecture; trajectory storage and infeasible multiple shooting retain their semantics.
+
+### Completed implementation and acceptance gates
+
+1. Fixed batched-cost synchronization before cloning updated selections, including empty selections. Documented and regression-tested terminal last-control evaluation with state-only derivative consumption.
+2. Added node-local `StateSpaceWorkspace` caches with exact input/generation invalidation, separate state roles, lazy compatibility geometry, and lazy ambient aggregation. Symbolic geometry uses separate CasADi adapters.
+3. Added `off` / `once` (default) / `verbose` diagnostics, pre-registered node-local counters, and solver-thread reporting for actual compatibility work.
+4. Fused combined ABA and contact-KKT evaluation while retaining value-only routes, factorization thresholds, residual checks, and failure semantics. Tests assert one nominal algorithm/factorization per combined call.
+5. Compiled immutable graph dispatch/mapping plans and added tangent Jacobian products through cached wrappers. Ambient-product capability no longer vetoes compatible tangent coordinates; context replacement invalidates cached plan pointers.
+6. Specialized Pinocchio defect transport/application and product dispatch, retaining global rank certification and generic fallback near logarithm branch cuts.
+
+All solver comparisons and timings use **legacy line search**. Give Spot forward/contact dynamics (16/32 nodes) and Kyon kinematics/collision (30 nodes, collision on/off) equal weight. Record Release, profiling-disabled raw samples, warmups, setup, iterations, feasibility, trajectories, steps, multipliers, and accepted trials. Verify serial/two-thread and Riccati/KKT parity. Machine-dependent timing limits do not belong in CTest. The pre-existing managed `filter_sqp` failure is outside these acceptance gates.
+
+### Validation status and remaining work
+
+Completed: 15 relevant CTest suites, 24 managed legacy cases, the Python native/legacy interop suite, and the Kyon comparison/replay integration test. Complete serial/two-thread and Riccati/KKT traces agree within `7e-15`. Fully direct sweeps request no compatibility retractions/projections. Native combined ABA/contact kernels improved by about 16%/24%; complete-workload timing differences remain within observed baseline variability. Retained-memory and allocation tradeoffs, raw samples, and reproducible commands are in [the completion report](horizon/cpp/docs/tangent_completion_results.md).
+
+The pre-existing `filter_sqp` failure remains isolated outside the acceptance gates. Remaining work is limited to the explicitly deferred experiments below. The detailed architecture sections retain the contracts implemented by the completed phases.
+
+### Deferred experiments
+
+Structural sparsity, analytical exact-Hessian curvature, alternative KKT factorizations, broader cross-call Pinocchio caching, and removing rank-certification factorizations remain deferred. Preserve exact-Hessian and Gauss–Newton correctness.
+
+### Existing implementation detail: solver-facing tangent contracts
 
 - Define explicit local derivative interfaces for dynamics, constraints, residuals, and scalar costs. Associate each with its state-space identity, base point, dimensions, and tangent-coordinate convention.
 - Dynamics return their predicted state in storage coordinates and derivatives mapping state-tangent and control perturbations to the tangent space at that predicted state.
@@ -56,5 +81,5 @@ At a multiple-shooting node, the predicted next state and the independently stor
 - Compare solver steps, multipliers, residuals, accepted trials, and trajectories against the existing solver in serial and multithreaded runs.
 - Measure native leaves, CasADi local derivatives, graph propagation, defect transport, and full derivative sweeps separately on the same problem, state, solver settings, and thread count. Report profiling-disabled wall time separately from instrumented timings and instruction counts.
 
-Implementation order: tangent contracts, direct native derivatives, CasADi perturbation compilation, structured defect transport, then solver cleanup. Validate correctness and measure each stage before proceeding.
+The completed implementation preserves these contracts. Future optimization experiments must retain the same correctness and measurement gates described in the completion report.
 

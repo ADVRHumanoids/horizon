@@ -1,0 +1,28 @@
+# Kokkos installations built with nvcc_wrapper export CUDA flags guarded by
+# COMPILE_LANGUAGE:CXX. Use CMake's CUDA language instead, keeping those flags
+# off host compilation and host linking. CPU Kokkos usage is unchanged.
+function(horizon_kokkos_native_cuda_options)
+    foreach(target IN LISTS ARGN)
+        if(NOT TARGET ${target})
+            continue()
+        endif()
+        get_target_property(aliased_target ${target} ALIASED_TARGET)
+        if(aliased_target)
+            set(target ${aliased_target})
+        endif()
+        foreach(property INTERFACE_COMPILE_OPTIONS INTERFACE_LINK_OPTIONS INTERFACE_COMPILE_DEFINITIONS)
+            get_target_property(options ${target} ${property})
+            if(options)
+                string(REPLACE "COMPILE_LANGUAGE:CXX" "COMPILE_LANGUAGE:CUDA" options "${options}")
+                string(REPLACE "LINK_LANGUAGE:CXX" "LINK_LANGUAGE:CUDA" options "${options}")
+                set_property(TARGET ${target} PROPERTY ${property} "${options}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
+function(horizon_kokkos_device_sources)
+    if(Kokkos_ENABLE_CUDA)
+        set_source_files_properties(${ARGN} PROPERTIES LANGUAGE CUDA)
+    endif()
+endfunction()

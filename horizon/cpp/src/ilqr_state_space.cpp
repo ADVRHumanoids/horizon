@@ -1,3 +1,4 @@
+#include "ilqr/compatibility_diagnostics.h"
 #include "ilqr/state_space.h"
 #include <Eigen/Cholesky>
 #include <Eigen/Geometry>
@@ -8,8 +9,22 @@
 
 namespace horizon::ilqr
 {
+void TangentLinearization::valueAndTangentJacobianProduct(
+    Input x, MatrixInput directions, VectorOutput value, MatrixOutput product)
+{
+    const auto *space = localInputSpace();
+    if (!space || directions.rows() != space->tangentSize() ||
+        product.rows() != value.size() || product.cols() != directions.cols())
+    {
+        throw std::invalid_argument("tangent Jacobian product size mismatch");
+    }
+    Matrix jac(value.size(), space->tangentSize());
+    valueAndTangentLinearization(x, value, jac);
+    product.noalias() = jac * directions;
+}
 void StateSpace::retractionJacobian(Input x, MatrixOutput jac) const
 {
+    CompatibilityDiagnostics::hit(this, CompatibilityKind::NumericalRetraction);
     const double eps = 1e-6;
     Vector d = Vector::Zero(tangentSize()), plus(stateSize()),
            minus(stateSize());
@@ -24,6 +39,7 @@ void StateSpace::retractionJacobian(Input x, MatrixOutput jac) const
 }
 void StateSpace::tangentProjection(Input x, MatrixOutput projection) const
 {
+    CompatibilityDiagnostics::hit(this, CompatibilityKind::NumericalProjection);
     Matrix R(stateSize(), tangentSize());
     retractionJacobian(x, R);
     projection = (R.transpose() * R).ldlt().solve(R.transpose());
@@ -38,6 +54,7 @@ void StateSpace::projectDirections(Input x, MatrixInput storage,
 void StateSpace::retractionHessian(Input x, Input weights,
                                    MatrixOutput hess) const
 {
+    CompatibilityDiagnostics::hit(this, CompatibilityKind::NumericalCurvature);
     const double eps = 1e-4;
     Vector d = Vector::Zero(tangentSize()), e = d;
     Vector pp(stateSize()), pm(stateSize()), mp(stateSize()), mm(stateSize());
@@ -61,6 +78,7 @@ void StateSpace::retractionHessian(Input x, Input weights,
 void StateSpace::differenceJacobians(Input from, Input to, MatrixOutput a,
                                      MatrixOutput b) const
 {
+    CompatibilityDiagnostics::hit(this, CompatibilityKind::NumericalDifference);
     const double eps = 1e-6;
     Vector d = Vector::Zero(tangentSize()), plus(stateSize()),
            minus(stateSize());
@@ -87,6 +105,63 @@ void StateSpace::defectBlocks(std::vector<DefectBlock> &blocks) const
     blocks.push_back({0, tangentSize(), false});
 }
 
+bool StateSpace::defectTransport(Input, Input, Input, MatrixOutput) const
+{
+    return false;
+}
+void StateSpace::applyDefectTransport(Input, Input, Input,
+                                      MatrixInput transport, MatrixOutput A,
+                                      MatrixOutput B) const
+{
+    A = (transport * A).eval();
+    B = (transport * B).eval();
+}
+bool EuclideanSpace::defectTransport(Input, Input, Input,
+                                     MatrixOutput transport) const
+{
+    transport.setIdentity();
+    return true;
+}
+void EuclideanSpace::applyDefectTransport(Input, Input, Input, MatrixInput,
+                                          MatrixOutput, MatrixOutput) const
+{
+}
+bool ProductSpace::defectTransport(Input stored, Input predicted, Input gap,
+                                   MatrixOutput transport) const
+{
+    transport.setZero();
+    int ns = 0, nt = 0;
+    for (const auto &space : _spaces)
+    {
+        const int s = space->stateSize(), t = space->tangentSize();
+        if (!space->defectTransport(
+                stored.segment(ns, s), predicted.segment(ns, s),
+                gap.segment(nt, t), transport.block(nt, nt, t, t)))
+        {
+            return false;
+        }
+        ns += s;
+        nt += t;
+    }
+    return true;
+}
+void ProductSpace::applyDefectTransport(Input stored, Input predicted,
+                                        Input gap, MatrixInput transport,
+                                        MatrixOutput A, MatrixOutput B) const
+{
+    int ns = 0, nt = 0;
+    for (const auto &space : _spaces)
+    {
+        const int s = space->stateSize(), t = space->tangentSize();
+        space->applyDefectTransport(
+            stored.segment(ns, s), predicted.segment(ns, s), gap.segment(nt, t),
+            transport.block(nt, nt, t, t), A.middleRows(nt, t),
+            B.middleRows(nt, t));
+        ns += s;
+        nt += t;
+    }
+}
+
 void StateSpace::linearizeDefect(Input from, Input to, VectorOutput gap,
                                  MatrixOutput dfrom, MatrixOutput dto,
                                  MatrixOutput transport,
@@ -109,7 +184,15 @@ void StateSpace::linearizeDefect(Input from, Input to, VectorOutput gap,
         {
             throw std::runtime_error("singular state difference derivative");
         }
-        transport = -lu.solve(dto);
+        if (!defectTransport(from, to, gap, transport))
+        {
+            if (nt > 7)
+            {
+                CompatibilityDiagnostics::hit(
+                    this, CompatibilityKind::GenericTransport);
+            }
+            transport = -lu.solve(dto);
+        }
         defect = -lu.solve(gap);
     };
     // At small dimensions the dense solve is faster than allocating block LUs.
@@ -182,23 +265,43 @@ void StateSpace::linearizeDefect(Input from, Input to, VectorOutput gap,
             }
         }
     }
-    transport.setZero();
+    const bool analytical = defectTransport(from, to, gap, transport);
+    if (!analytical)
+    {
+        for (const auto &block : blocks)
+        {
+            if (!block.euclidean && block.size > 7)
+            {
+                CompatibilityDiagnostics::hit(
+                    this, CompatibilityKind::GenericTransport);
+                break;
+            }
+        }
+        transport.setZero();
+    }
     for (std::size_t i = 0; i < blocks.size(); ++i)
     {
         const auto &block = blocks[i];
         if (block.euclidean)
         {
-            transport.block(block.offset, block.offset, block.size, block.size)
-                .setIdentity();
+            if (!analytical)
+            {
+                transport
+                    .block(block.offset, block.offset, block.size, block.size)
+                    .setIdentity();
+            }
             defect.segment(block.offset, block.size) =
                 gap.segment(block.offset, block.size);
         }
         else
         {
-            transport.block(block.offset, block.offset, block.size,
-                            block.size) =
-                -factors[i].solve(dto.block(block.offset, block.offset,
-                                            block.size, block.size));
+            if (!analytical)
+            {
+                transport.block(block.offset, block.offset, block.size,
+                                block.size) =
+                    -factors[i].solve(dto.block(block.offset, block.offset,
+                                                block.size, block.size));
+            }
             defect.segment(block.offset, block.size) =
                 -factors[i].solve(gap.segment(block.offset, block.size));
         }
@@ -397,6 +500,24 @@ TangentFunction::TangentFunction(std::shared_ptr<const StateSpace> space,
     // Hessian scratch lazily, so first-derivative solves do not retain several
     // unused quadratic-size matrices in every node's native clone.
 }
+void TangentFunction::registerDiagnostics(CompatibilityDiagnostics &diagnostics,
+                                          const void *identity)
+{
+    Function::registerDiagnostics(diagnostics, identity);
+    std::function<void(const StateSpace &)> register_space =
+        [&](const auto &space)
+    {
+        diagnostics.registerIdentity(&space);
+        if (auto product = dynamic_cast<const ProductSpace *>(&space))
+        {
+            for (const auto &component : product->components())
+            {
+                register_space(*component);
+            }
+        }
+    };
+    register_space(*_space);
+}
 void TangentFunction::projection(Input x)
 {
     _projection.resize(_space->tangentSize(), inputSize());
@@ -412,6 +533,10 @@ void TangentFunction::jacobianImpl(Input x, MatrixOutput jac)
 void TangentFunction::valueAndTangentJacobian(Input x, VectorOutput value,
                                               MatrixOutput jac)
 {
+    if (expectsFusedTangentEvaluation())
+    {
+        CompatibilityDiagnostics::hit(this, CompatibilityKind::UnfusedDynamics);
+    }
     evaluateImpl(x, value);
     tangentJacobian(x, jac);
 }

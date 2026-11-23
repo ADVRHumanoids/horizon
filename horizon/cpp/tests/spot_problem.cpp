@@ -111,6 +111,8 @@ struct Problem::Impl
 
         horizon::IterativeLQR::OptionDict options{
             {"ilqr.n_threads", threads},
+            {"ilqr.globalization", std::string("legacy")},
+            {"ilqr.compatibility_diagnostics", std::string("off")},
             {"ilqr.constraint_violation_threshold", 1e-7},
             {"ilqr.defect_norm_threshold", 1e-7},
             {"ilqr.merit_der_threshold", 1e-8},

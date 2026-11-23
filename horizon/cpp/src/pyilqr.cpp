@@ -132,6 +132,22 @@ PYBIND11_MODULE(pyilqr, m)
         .def("input", &IterativeLQR::input)
         .def("gain", &IterativeLQR::gain)
         .def("getProfilingInfo", &IterativeLQR::getProfilingInfo)
+        .def("getCompatibilitySummary",
+             [](const IterativeLQR &solver)
+             {
+                 py::list result;
+                 for (const auto &counter : solver.compatibilitySummary())
+                 {
+                     py::dict row;
+                     row["identity"] =
+                         reinterpret_cast<std::uintptr_t>(counter.identity);
+                     row["kind"] = static_cast<int>(counter.kind);
+                     row["count"] = counter.count;
+                     row["reason"] = counter.reason;
+                     result.append(std::move(row));
+                 }
+                 return result;
+             })
         .def("getIterationHistory", &IterativeLQR::getIterationHistory)
         .def("setIterationCallback", &IterativeLQR::setIterationCallback)
         .def("getStateTrajectory", &IterativeLQR::getStateTrajectory)

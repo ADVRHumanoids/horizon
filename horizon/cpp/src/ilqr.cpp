@@ -97,6 +97,15 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     // set options _hxx_reg_base
     _verbose = value_or(opt, "ilqr.verbose", 0);
     _log = value_or(opt, "ilqr.log", 0);
+    _compatibility_diagnostics =
+        value_or(opt, "ilqr.compatibility_diagnostics", std::string("once"));
+    if (_compatibility_diagnostics != "off" &&
+        _compatibility_diagnostics != "once" &&
+        _compatibility_diagnostics != "verbose")
+    {
+        throw std::invalid_argument(
+            "ilqr.compatibility_diagnostics must be off, once, or verbose");
+    }
     _rti = value_or(opt, "ilqr.rti", 0);
     _step_length = value_or(opt, "ilqr.step_length", 1.0);
 
@@ -671,14 +680,51 @@ void IterativeLQR::updateIndices()
     for (auto &context : _evaluation_contexts)
     {
         context = std::make_shared<ilqr::EvaluationContext>();
+        std::function<void(const ilqr::StateSpace &)> register_space =
+            [&](const auto &space)
+        {
+            context->diagnostics->registerIdentity(&space);
+            if (auto product = dynamic_cast<const ilqr::ProductSpace *>(&space))
+            {
+                for (const auto &component : product->components())
+                {
+                    register_space(*component);
+                }
+            }
+        };
+        register_space(*_space);
+    }
+    for (int k = 0; k <= _N; ++k)
+    {
+        _cost[k].geometry = _constraint[k].geometry =
+            _evaluation_contexts[k]->geometry;
+        if (k < _N)
+        {
+            _dyn[k].geometry = _evaluation_contexts[k]->geometry;
+        }
     }
     for (int k = 0; k < _N; ++k)
     {
+        _evaluation_contexts[k]->diagnostics->registerIdentity(&_dyn[k],
+                                                               &_dyn.front());
         if (_dyn[k].native)
         {
             _dyn[k].native->function->setEvaluationContext(
                 _evaluation_contexts[k]);
+            auto &w = *_dyn[k].native;
+            w.function->registerDiagnostics(
+                *_evaluation_contexts[k]->diagnostics, w.spec.function.get());
+            if (auto graph = dynamic_cast<ilqr::StageTangentLinearization *>(
+                    w.function.get()))
+            {
+                graph->prepareStage(*_space, _nu);
+            }
         }
+    }
+    // Synchronize batch slots before cloning entities for the new nodes.
+    for (auto &[name, cost] : _cost_map)
+    {
+        cost->synchronizeIndices(_N);
     }
     // clear costs
     for (auto &c : _cost)
@@ -692,11 +738,47 @@ void IterativeLQR::updateIndices()
         for (int i : item.second->indices)
         {
             auto clone = item.second->clone();
+            _evaluation_contexts[i]->diagnostics->registerIdentity(
+                clone.get(), item.second.get());
+            if (_compatibility_diagnostics != "off")
+            {
+                if (auto symbolic =
+                        std::dynamic_pointer_cast<IntermediateCostEntity>(
+                            clone);
+                    symbolic && !symbolic->local.is_valid() &&
+                    !dynamic_cast<const ilqr::EuclideanSpace *>(_space.get()))
+                {
+                    _evaluation_contexts[i]->diagnostics->record(
+                        clone.get(), ilqr::CompatibilityKind::LocalCompilation);
+                }
+            }
             if (auto managed =
                     std::dynamic_pointer_cast<ManagedCostEntity>(clone))
             {
-                managed->workspace->function->setEvaluationContext(
-                    _evaluation_contexts[i]);
+                auto &w = *managed->workspace;
+                w.function->setEvaluationContext(_evaluation_contexts[i]);
+                w.function->registerDiagnostics(
+                    *_evaluation_contexts[i]->diagnostics,
+                    w.spec.function.get());
+                if (auto graph =
+                        dynamic_cast<ilqr::StageTangentLinearization *>(
+                            w.function.get()))
+                {
+                    graph->prepareStage(*_space, _nu);
+                }
+                if (_compatibility_diagnostics != "off" &&
+                    !w.local.is_valid() &&
+                    dynamic_cast<ilqr::SymbolicStageSource *>(
+                        w.function.get()) &&
+                    !dynamic_cast<ilqr::SymbolicStageSource *>(w.function.get())
+                         ->symbolicStage()
+                         .is_null() &&
+                    !dynamic_cast<const ilqr::EuclideanSpace *>(_space.get()))
+                {
+                    _evaluation_contexts[i]->diagnostics->record(
+                        w.function.get(),
+                        ilqr::CompatibilityKind::LocalCompilation);
+                }
             }
             _cost[i].addCost(std::move(clone));
         }
@@ -720,13 +802,73 @@ void IterativeLQR::updateIndices()
         for (int i : item.second->indices)
         {
             auto clone = item.second->clone();
+            _evaluation_contexts[i]->diagnostics->registerIdentity(
+                clone.get(), item.second.get());
             if (clone->native)
             {
-                clone->native->function->setEvaluationContext(
-                    _evaluation_contexts[i]);
+                auto &w = *clone->native;
+                w.function->setEvaluationContext(_evaluation_contexts[i]);
+                w.function->registerDiagnostics(
+                    *_evaluation_contexts[i]->diagnostics,
+                    w.spec.function.get());
+                if (auto graph =
+                        dynamic_cast<ilqr::StageTangentLinearization *>(
+                            w.function.get()))
+                {
+                    graph->prepareStage(*_space, _nu);
+                }
             }
             _constraint[i].addConstraint(std::move(clone));
         }
+    }
+}
+
+std::vector<ilqr::CompatibilityCounter>
+IterativeLQR::compatibilitySummary() const
+{
+    std::map<std::pair<const void *, ilqr::CompatibilityKind>,
+             ilqr::CompatibilityCounter>
+        totals;
+    if (_compatibility_diagnostics == "off")
+    {
+        return {};
+    }
+    for (const auto &context : _evaluation_contexts)
+    {
+        for (const auto &counter : context->diagnostics->summary())
+        {
+            auto [it, inserted] = totals.try_emplace(
+                std::make_pair(counter.identity, counter.kind), counter);
+            if (!inserted)
+            {
+                it->second.count += counter.count;
+            }
+        }
+    }
+    std::vector<ilqr::CompatibilityCounter> result;
+    for (auto &[key, counter] : totals)
+    {
+        result.push_back(std::move(counter));
+    }
+    return result;
+}
+void IterativeLQR::reportCompatibility()
+{
+    if (_compatibility_diagnostics == "off")
+    {
+        return;
+    }
+    for (const auto &counter : compatibilitySummary())
+    {
+        const auto key = std::make_pair(counter.identity, counter.kind);
+        if (_compatibility_diagnostics == "verbose" ||
+            !_reported_compatibility.count(key))
+        {
+            std::cerr << "iLQR compatibility [" << counter.identity
+                      << "]: " << counter.reason << " (count=" << counter.count
+                      << ")\n";
+        }
+        _reported_compatibility[key] = true;
     }
 }
 
@@ -1146,6 +1288,7 @@ void IterativeLQR::linearize_quadratize()
     if (_th_pool.size() > 0)
     {
         linearize_quadratize_mt();
+        reportCompatibility();
         return;
     }
 
@@ -1156,15 +1299,27 @@ void IterativeLQR::linearize_quadratize()
     }
 
     // handle final cost and constraint
-    // note: these are only function of the state!
+    // Evaluate with the last control; the backward pass consumes only the
+    // terminal state quadratic/constraint, ignoring terminal control
+    // derivatives.
+    ilqr::CompatibilityDiagnostics::Scope terminal_scope(
+        _compatibility_diagnostics == "off"
+            ? nullptr
+            : _evaluation_contexts.back()->diagnostics.get());
     _cost.back().quadratize(state(_N), input(_N - 1),
                             _N); // note: input not used here!
-    _constraint.back().linearize(state(_N), input(_N - 1),
-                                 _N); // note: input not used here!
+    _constraint.back().linearize(
+        state(_N), input(_N - 1),
+        _N); // terminal control derivatives are ignored
+    reportCompatibility();
 }
 
 void IterativeLQR::linearize_quadratize_inner(int i)
 {
+    ilqr::CompatibilityDiagnostics::Scope diagnostic_scope(
+        _compatibility_diagnostics == "off"
+            ? nullptr
+            : _evaluation_contexts[i]->diagnostics.get());
 
     auto xi = state(i);
     auto ui = input(i);
@@ -1208,6 +1363,10 @@ void IterativeLQR::linearize_quadratize_mt()
         {
             linearize_quadratize_inner(i);
         }
+        ilqr::CompatibilityDiagnostics::Scope terminal_scope(
+            _compatibility_diagnostics == "off"
+                ? nullptr
+                : _evaluation_contexts.back()->diagnostics.get());
         _cost.back().quadratize(state(_N), input(_N - 1), _N);
         _constraint.back().linearize(state(_N), input(_N - 1), _N);
     }
@@ -1491,10 +1650,9 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
         }
         else
         {
-            Rx.resize(x.size(), space->tangentSize());
-            space->retractionJacobian(x, Rx);
-            native->linearizeLocal(space.get(), Rx, u.size());
-            localA = native->localJac.leftCols(Rx.cols());
+            const ilqr::StageGeometry access(*space, x, geometry.get());
+            native->linearizeLocal(space.get(), access, u.size());
+            localA = native->localJac.leftCols(space->tangentSize());
             localB = native->localJac.rightCols(u.size());
         }
     }
@@ -1513,6 +1671,11 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
     }
     else
     {
+        if (!dynamic_cast<const ilqr::EuclideanSpace *>(space.get()))
+        {
+            ilqr::CompatibilityDiagnostics::hit(
+                this, ilqr::CompatibilityKind::LocalCompilation);
+        }
         df.setInput(0, x);
         df.setInput(1, u);
         set_param_inputs(param, k, df);
@@ -1538,13 +1701,28 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
     if (!native && !tangent_output)
     {
         Rx.resize(x.size(), nt);
-        space->retractionJacobian(x, Rx);
+        if (geometry)
+        {
+            Rx = geometry->retraction(*space, x);
+        }
+        else
+        {
+            space->retractionJacobian(x, Rx);
+        }
     }
     space->linearizeDefect(xnext, prediction, gap, Dfrom, Dto, transport, d);
+    if (tangent_output)
+    {
+        space->applyDefectTransport(xnext, prediction, gap, transport, localA,
+                                    localB);
+        return;
+    }
     if (!tangent_output)
     {
         projection.resize(nt, x.size());
-        space->tangentProjection(prediction, projection);
+        projection = geometry
+            ? geometry->projection(*space, prediction)
+            : (space->tangentProjection(prediction, projection), projection);
         transport = (transport * projection).eval();
     }
     if (native || tangent_output)
@@ -1811,7 +1989,7 @@ void IterativeLQR::IntermediateCostEntity::quadratize(VecConstRef x,
 
 bool IterativeLQR::IntermediateCostEntity::quadratizeLocal(
     VecConstRef x, VecConstRef u, int k, const ilqr::StateSpace *,
-    MatConstRef retraction, Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
+    const ilqr::StageGeometry &geometry, Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
     Eigen::MatrixXd &P, Eigen::VectorXd &q, Eigen::VectorXd &r)
 {
     if (!local.is_valid())
@@ -1822,7 +2000,7 @@ bool IterativeLQR::IntermediateCostEntity::quadratizeLocal(
     local.setInput(1, u);
     set_param_inputs(param, k, local);
     local.call();
-    const int nt = retraction.cols(), nu = u.size();
+    const int nt = geometry.tangentSize(), nu = u.size();
     const auto &value = local.getOutput(0);
     const auto &jac = local.getOutput(1);
     const auto &hess = local.getOutput(2);
@@ -1973,12 +2151,9 @@ VecConstRef IterativeLQR::IntermediateCost::r() const
     return _r;
 }
 
-IterativeLQR::IntermediateCost::IntermediateCost(int nx, int nu)
+IterativeLQR::IntermediateCost::IntermediateCost(int /*nx*/, int nu)
 {
-    _Q.setZero(nx, nx);
     _R.setZero(nu, nu);
-    _P.setZero(nu, nx);
-    _q.setZero(nx);
     _r.setZero(nu);
 }
 
@@ -2005,30 +2180,29 @@ void IterativeLQR::IntermediateCost::quadratize(VecConstRef x, VecConstRef u,
               nt = space ? space->tangentSize() : ns;
     const bool manifold =
         space && !dynamic_cast<const ilqr::EuclideanSpace *>(space.get());
-    _Q.setZero(ns, ns);
     _R.setZero(nu, nu);
-    _P.setZero(nu, ns);
-    _q.setZero(ns);
     _r.setZero(nu);
     _Qlocal.setZero(nt, nt);
     _Plocal.setZero(nu, nt);
     _qlocal.setZero(nt);
-    _Rx.resize(ns, nt);
-    if (space)
-    {
-        space->retractionJacobian(x, _Rx);
-    }
-    else
-    {
-        _Rx.setIdentity();
-    }
-    _curvatureGradient.setZero(ns);
+    const ilqr::StageGeometry access = space
+        ? ilqr::StageGeometry(*space, x, geometry.get())
+        : ilqr::StageGeometry(Eigen::MatrixXd::Identity(ns, ns));
+    bool ambient = false;
     for (auto &it : items)
     {
-        if (it->quadratizeLocal(x, u, k, space.get(), _Rx, _Qlocal, _R, _Plocal,
-                                _qlocal, _r))
+        if (it->quadratizeLocal(x, u, k, space.get(), access, _Qlocal, _R,
+                                _Plocal, _qlocal, _r))
         {
             continue;
+        }
+        if (!ambient)
+        {
+            _Q.setZero(ns, ns);
+            _P.setZero(nu, ns);
+            _q.setZero(ns);
+            _curvatureGradient.setZero(ns);
+            ambient = true;
         }
         it->quadratize(x, u, k, _Q, _R, _P);
         _q += it->q();
@@ -2042,25 +2216,38 @@ void IterativeLQR::IntermediateCost::quadratize(VecConstRef x, VecConstRef u,
     _r *= scale;
     if (manifold)
     {
-        _product.noalias() = _Q * _Rx;
-        _Qlocal.noalias() += _Rx.transpose() * _product;
-        if (!_curvatureGradient.isZero(0))
+        if (ambient)
         {
-            _curvature.resize(nt, nt);
-            space->retractionHessian(x, _curvatureGradient, _curvature);
-            _Qlocal += _curvature;
+            _Rx = access.retraction();
+            _product.noalias() = _Q * _Rx;
+            _Qlocal.noalias() += _Rx.transpose() * _product;
+            if (!_curvatureGradient.isZero(0))
+            {
+                _curvature.resize(nt, nt);
+                space->retractionHessian(x, _curvatureGradient, _curvature);
+                _Qlocal += _curvature;
+            }
+            _Plocal.noalias() += _P * _Rx;
+            _qlocal.noalias() += _Rx.transpose() * _q;
         }
-        _Plocal.noalias() += _P * _Rx;
-        _qlocal.noalias() += _Rx.transpose() * _q;
         _Qlocal *= scale;
         _Plocal *= scale;
         _qlocal *= scale;
     }
     else
     {
-        _Q += _Qlocal;
-        _P += _Plocal;
-        _q += _qlocal;
+        if (ambient)
+        {
+            _Q += _Qlocal;
+            _P += _Plocal;
+            _q += _qlocal;
+        }
+        else
+        {
+            _Q = _Qlocal;
+            _P = _Plocal;
+            _q = _qlocal;
+        }
         _Q *= scale;
         _P *= scale;
         _q *= scale;
@@ -2371,7 +2558,7 @@ VecConstRef IterativeLQR::Constraint::h() const
 
 int IterativeLQR::Constraint::size() const
 {
-    return _C.rows();
+    return _h.size();
 }
 
 bool IterativeLQR::Constraint::is_valid() const
@@ -2391,23 +2578,17 @@ void IterativeLQR::Constraint::linearize(VecConstRef x, VecConstRef u, int k)
     const bool manifold =
         space && !dynamic_cast<const ilqr::EuclideanSpace *>(space.get());
     const int nt = space ? space->tangentSize() : x.size();
-    _Rx.resize(x.size(), nt);
-    if (space)
-    {
-        space->retractionJacobian(x, _Rx);
-    }
-    else
-    {
-        _Rx.setIdentity();
-    }
-    _Clocal.resize(_C.rows(), nt);
+    const ilqr::StageGeometry access = space
+        ? ilqr::StageGeometry(*space, x, geometry.get())
+        : ilqr::StageGeometry(Eigen::MatrixXd::Identity(x.size(), x.size()));
+    _Clocal.resize(_h.size(), nt);
     int i = 0;
     for (auto &it : items)
     {
         const int nc = it->C().rows();
         if (it->native || it->local.is_valid())
         {
-            it->linearizeLocal(x, u, k, space.get(), _Rx);
+            it->linearizeLocal(x, u, k, space.get(), access);
             if (manifold)
             {
                 _Clocal.middleRows(i, nc) = it->C();
@@ -2419,11 +2600,20 @@ void IterativeLQR::Constraint::linearize(VecConstRef x, VecConstRef u, int k)
         }
         else
         {
-            it->linearize(x, u, k);
-            _C.middleRows(i, nc) = it->C();
             if (manifold)
             {
-                _Clocal.middleRows(i, nc).noalias() = it->C() * _Rx;
+                ilqr::CompatibilityDiagnostics::hit(
+                    it.get(), ilqr::CompatibilityKind::LocalCompilation);
+            }
+            it->linearize(x, u, k);
+            if (!manifold)
+            {
+                _C.middleRows(i, nc) = it->C();
+            }
+            if (manifold)
+            {
+                _Clocal.middleRows(i, nc).noalias() =
+                    it->C() * access.retraction();
             }
         }
         _D.middleRows(i, nc) = it->D();
@@ -2457,7 +2647,10 @@ void IterativeLQR::Constraint::addConstraint(ConstraintEntity::Ptr h)
     int total_size = size();
     total_size += h->C().rows();
 
-    _C.setZero(total_size, _C.cols());
+    if (!space || dynamic_cast<const ilqr::EuclideanSpace *>(space.get()))
+    {
+        _C.setZero(total_size, _C.cols());
+    }
     _D.setZero(total_size, _D.cols());
     _h.setZero(total_size);
 }

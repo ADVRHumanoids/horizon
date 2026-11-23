@@ -6,8 +6,8 @@
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/joint-configuration.hpp>
-#include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/kinematics-derivatives.hpp>
+#include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/spatial/explog.hpp>
 #include <pinocchio/spatial/skew.hpp>
 #include <stdexcept>
@@ -86,11 +86,63 @@ void scaleUnitCoordinates(const pinocchio::JointModel &joint, ilqr::Input q,
             q.segment(offset, coordinates).norm();
     }
 }
+// Immutable joint metadata is prepared once, outside derivative sweeps.
+void rotationBlocks(const pinocchio::JointModel &joint,
+                    std::vector<std::pair<int, int>> &blocks)
+{
+    if (const auto *composite =
+            boost::get<pinocchio::JointModelComposite>(&joint.toVariant()))
+    {
+        for (const auto &child : composite->joints)
+        {
+            rotationBlocks(child, blocks);
+        }
+        return;
+    }
+    const auto name = joint.shortname();
+    if ((name.find("FreeFlyer") != std::string::npos ||
+         name.find("Spherical") != std::string::npos) &&
+        joint.nq() == joint.nv() + 1)
+    {
+        blocks.emplace_back(joint.idx_v() + joint.nv() - 3, 3);
+    }
+    else if (name.find("Planar") != std::string::npos)
+    {
+        blocks.emplace_back(joint.idx_v() + 2, 1);
+    }
+}
+std::vector<std::pair<int, int>>
+rotationBlocks(const std::shared_ptr<const pinocchio::Model> &model)
+{
+    std::vector<std::pair<int, int>> result;
+    if (model)
+    {
+        for (pinocchio::JointIndex i = 1; i < model->njoints; ++i)
+        {
+            rotationBlocks(model->joints[i], result);
+        }
+    }
+    return result;
+}
+// dDifference's logarithm chart loses precision immediately at the pi cut.
+// Keep the certified generic derivative solve there, including for composites.
+bool nearRotationBranch(const std::vector<std::pair<int, int>> &blocks,
+                        ilqr::Input gap)
+{
+    for (const auto &[offset, size] : blocks)
+    {
+        if (gap.segment(offset, size).norm() > std::acos(-1.) - 1e-5)
+        {
+            return true;
+        }
+    }
+    return false;
+}
 } // namespace
 
 PinocchioConfiguration::PinocchioConfiguration(
     std::shared_ptr<const pinocchio::Model> m)
-    : model(std::move(m))
+    : model(std::move(m)), _rotation_blocks(rotationBlocks(model))
 {
     if (!model)
     {
@@ -184,6 +236,50 @@ void PinocchioConfiguration::defectBlocks(
             blocks.push_back({joint.idx_v(), joint.nv(), false});
         }
     }
+}
+
+bool PinocchioConfiguration::defectTransport(ilqr::Input stored,
+                                             ilqr::Input predicted,
+                                             ilqr::Input gap,
+                                             ilqr::MatrixOutput transport) const
+{
+    // The analytical identity requires normalized bases. Keep the certified
+    // legacy solve when storage coordinates are accepted off the manifold.
+    if (!pinocchio::isNormalized(*model, stored, 1e-10) ||
+        !pinocchio::isNormalized(*model, predicted, 1e-10))
+    {
+        ilqr::CompatibilityDiagnostics::hit(
+            this, ilqr::CompatibilityKind::GenericTransport);
+        return false;
+    }
+
+    if (nearRotationBranch(_rotation_blocks, gap))
+    {
+        ilqr::CompatibilityDiagnostics::hit(
+            this, ilqr::CompatibilityKind::GenericTransport);
+        return false;
+    }
+    transport.setZero();
+    pinocchio::dIntegrate(*model, predicted, -gap, transport, pinocchio::ARG0);
+    return true;
+}
+void PinocchioConfiguration::applyDefectTransport(ilqr::Input stored,
+                                                  ilqr::Input predicted,
+                                                  ilqr::Input gap,
+                                                  ilqr::MatrixInput transport,
+                                                  ilqr::MatrixOutput A,
+                                                  ilqr::MatrixOutput B) const
+{
+    if (!pinocchio::isNormalized(*model, stored, 1e-10) ||
+        !pinocchio::isNormalized(*model, predicted, 1e-10) ||
+        nearRotationBranch(_rotation_blocks, gap))
+    {
+        StateSpace::applyDefectTransport(stored, predicted, gap, transport, A,
+                                         B);
+        return;
+    }
+    pinocchio::dIntegrateTransport(*model, predicted, -gap, A, pinocchio::ARG0);
+    pinocchio::dIntegrateTransport(*model, predicted, -gap, B, pinocchio::ARG0);
 }
 
 PinocchioStep::PinocchioStep(std::shared_ptr<const PinocchioConfiguration> s,
@@ -364,18 +460,20 @@ void PinocchioModelWorkspace::ensureJointJacobians(ilqr::Input q)
 }
 
 void PinocchioModelWorkspace::ensureKinematicsDerivatives(ilqr::Input q,
-                                                           ilqr::Input v,
-                                                           ilqr::Input a)
+                                                          ilqr::Input v,
+                                                          ilqr::Input a)
 {
     resetForConfiguration(q);
     if (v.size() != _model->nv || a.size() != _model->nv || !v.allFinite() ||
         !a.allFinite())
     {
-        throw std::invalid_argument("invalid Pinocchio velocity or acceleration");
+        throw std::invalid_argument(
+            "invalid Pinocchio velocity or acceleration");
     }
     if (!_derivatives || !same(_v, v, true) || !same(_a, a, true))
     {
-        pinocchio::computeForwardKinematicsDerivatives(*_model, _data, _q, v, a);
+        pinocchio::computeForwardKinematicsDerivatives(*_model, _data, _q, v,
+                                                       a);
         _v = v;
         _a = a;
         _positions = _velocity = _acceleration = _derivatives = true;

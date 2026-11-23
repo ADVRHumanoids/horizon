@@ -2,6 +2,7 @@
 #define HORIZON_ILQR_STATE_SPACE_H
 
 #include "function.h"
+#include "state_space_workspace.h"
 
 namespace horizon::ilqr
 {
@@ -45,6 +46,14 @@ class StateSpace
     /** Difference, its two Jacobians, transport from the prediction tangent
      * to the shooting-state tangent, and the transported affine defect.
      */
+    /** Optional analytical transport. Called only after the same global rank
+     * certification as the generic solve. False requests the generic path. */
+    virtual bool defectTransport(Input stored, Input predicted, Input gap,
+                                 MatrixOutput transport) const;
+    /** Apply certified transport in place to tangent-output dynamics. */
+    virtual void applyDefectTransport(Input stored, Input predicted, Input gap,
+                                      MatrixInput transport, MatrixOutput A,
+                                      MatrixOutput B) const;
     void linearizeDefect(Input from, Input to, VectorOutput gap,
                          MatrixOutput dfrom, MatrixOutput dto,
                          MatrixOutput transport, VectorOutput defect) const;
@@ -74,6 +83,12 @@ class EuclideanSpace final : public StateSpace
     void differenceJacobians(Input from, Input to, MatrixOutput a,
                              MatrixOutput b) const override;
     void defectBlocks(std::vector<DefectBlock> &blocks) const override;
+
+    bool defectTransport(Input stored, Input predicted, Input gap,
+                         MatrixOutput transport) const override;
+    void applyDefectTransport(Input stored, Input predicted, Input gap,
+                              MatrixInput transport, MatrixOutput A,
+                              MatrixOutput B) const override;
 
   private:
     int _size;
@@ -185,6 +200,12 @@ class ProductSpace final : public StateSpace
                              MatrixOutput b) const override;
     void defectBlocks(std::vector<DefectBlock> &blocks) const override;
 
+    bool defectTransport(Input stored, Input predicted, Input gap,
+                         MatrixOutput transport) const override;
+    void applyDefectTransport(Input stored, Input predicted, Input gap,
+                              MatrixInput transport, MatrixOutput A,
+                              MatrixOutput B) const override;
+
   private:
     std::vector<std::shared_ptr<const StateSpace>> _spaces;
     int _ns = 0, _nt = 0;
@@ -198,6 +219,13 @@ class TangentLinearization
     virtual const StateSpace *localInputSpace() const = 0;
     virtual void valueAndTangentLinearization(Input x, VectorOutput value,
                                               MatrixOutput jac) = 0;
+    virtual bool hasTangentJacobianProduct() const
+    {
+        return false;
+    }
+    virtual void valueAndTangentJacobianProduct(Input x, MatrixInput directions,
+                                                VectorOutput value,
+                                                MatrixOutput product);
     virtual bool hasTangentHessian() const
     {
         return false;
@@ -214,7 +242,18 @@ class TangentLinearization
 class StageTangentLinearization
 {
   public:
+    virtual void
+    valueAndStageLinearizationLazy(Input input, const StateSpace &space,
+                                   int controls, const StageGeometry &geometry,
+                                   VectorOutput value, MatrixOutput jac)
+    {
+        valueAndStageLinearization(input, space, controls,
+                                   geometry.retraction(), value, jac);
+    }
     virtual ~StageTangentLinearization() = default;
+    virtual void prepareStage(const StateSpace &, int)
+    {
+    }
     virtual void
     valueAndStageLinearization(Input input, const StateSpace &state_space,
                                int control_size, MatrixInput retraction,
@@ -224,6 +263,15 @@ class StageTangentLinearization
 class StageTangentQuadratic
 {
   public:
+    virtual void
+    valueAndStageQuadraticLazy(Input input, const StateSpace &space,
+                               int controls, const StageGeometry &geometry,
+                               VectorOutput value, VectorOutput gradient,
+                               MatrixOutput hessian)
+    {
+        valueAndStageQuadratic(input, space, controls, geometry.retraction(),
+                               value, gradient, hessian);
+    }
     virtual ~StageTangentQuadratic() = default;
     virtual void valueAndStageQuadratic(Input input, const StateSpace &space,
                                         int control_size,
@@ -244,6 +292,8 @@ class TangentFunction : public Function, public TangentLinearization
   public:
     TangentFunction(std::shared_ptr<const StateSpace> input_space,
                     int output_size);
+    void registerDiagnostics(CompatibilityDiagnostics &diagnostics,
+                             const void *identity = nullptr) override;
     const StateSpace &tangentInputSpace() const
     {
         return *_space;
@@ -262,6 +312,12 @@ class TangentFunction : public Function, public TangentLinearization
                                 MatrixOutput hess) override;
 
   protected:
+    /** Dynamics backends that expect fusion can opt in to detecting use of
+     * the default separate value/Jacobian route. Kinematics stay quiet. */
+    virtual bool expectsFusedTangentEvaluation() const
+    {
+        return false;
+    }
     virtual void tangentJacobian(Input x, MatrixOutput jac) = 0;
     virtual void valueAndTangentJacobian(Input x, VectorOutput value,
                                          MatrixOutput jac);

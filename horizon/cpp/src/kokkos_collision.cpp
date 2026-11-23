@@ -1,4 +1,5 @@
 #include "horizon/kokkos_collision.h"
+#include "horizon/kokkos_runtime.h"
 #include <Kokkos_Core.hpp>
 #include <chrono>
 #include <cstring>
@@ -8,6 +9,38 @@
 
 namespace horizon::collision
 {
+// Keep Kokkos headers and initialization in this device translation unit.
+// Host applications use the opaque runtime API and need no CUDA compiler.
+struct KokkosRuntime::Impl
+{
+    static Kokkos::InitializationSettings settings(int threads)
+    {
+        if (threads < 0)
+        {
+            throw std::invalid_argument(
+                "Kokkos thread count must be nonnegative");
+        }
+        Kokkos::InitializationSettings result;
+        if (threads > 0)
+        {
+            result.set_num_threads(threads);
+        }
+        return result;
+    }
+    Kokkos::ScopeGuard guard;
+    explicit Impl(int threads) : guard(settings(threads))
+    {
+    }
+};
+KokkosRuntime::KokkosRuntime() : KokkosRuntime(0)
+{
+}
+KokkosRuntime::KokkosRuntime(int threads)
+    : impl(std::make_unique<Impl>(threads))
+{
+}
+KokkosRuntime::~KokkosRuntime() = default;
+
 namespace
 {
 using namespace ilqr;

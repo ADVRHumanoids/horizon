@@ -35,8 +35,8 @@ struct IterativeLQR::FunctionWorkspace
     void setDirections(MatConstRef retraction, int nu);
     void evaluateLocal();
     ilqr::TangentFunction *matchingTangent(const ilqr::StateSpace *space);
-    void linearizeLocal(const ilqr::StateSpace *space, MatConstRef retraction,
-                        int nu);
+    void linearizeLocal(const ilqr::StateSpace *space,
+                        const ilqr::StageGeometry &geometry, int nu);
 };
 
 struct IterativeLQR::Dynamics
@@ -52,6 +52,7 @@ struct IterativeLQR::Dynamics
 
     std::shared_ptr<FunctionWorkspace> native;
     std::shared_ptr<const ilqr::StateSpace> space;
+    std::shared_ptr<ilqr::StateSpaceWorkspace> geometry;
     Eigen::MatrixXd localA, localB, Rx, Dfrom, Dto, projection, transport;
     Eigen::VectorXd gap;
 
@@ -124,7 +125,8 @@ struct IterativeLQR::ConstraintEntity
 
     void linearize(VecConstRef x, VecConstRef u, int k);
     void linearizeLocal(VecConstRef x, VecConstRef u, int k,
-                        const ilqr::StateSpace *space, MatConstRef retraction);
+                        const ilqr::StateSpace *space,
+                        const ilqr::StageGeometry &geometry);
 
     void evaluate(VecConstRef x, VecConstRef u, int k);
 
@@ -173,6 +175,7 @@ struct IterativeLQR::Constraint
 
     std::vector<ConstraintEntity::Ptr> items;
     std::shared_ptr<const ilqr::StateSpace> space;
+    std::shared_ptr<ilqr::StateSpaceWorkspace> geometry;
 
   private:
     Eigen::MatrixXd _C;
@@ -209,14 +212,17 @@ struct IterativeLQR::CostEntityBase
                             Eigen::MatrixXd &P) = 0;
 
     virtual bool quadratizeLocal(VecConstRef, VecConstRef, int,
-                                 const ilqr::StateSpace *, MatConstRef,
+                                 const ilqr::StateSpace *,
+                                 const ilqr::StageGeometry &, Eigen::MatrixXd &,
                                  Eigen::MatrixXd &, Eigen::MatrixXd &,
-                                 Eigen::MatrixXd &, Eigen::VectorXd &,
-                                 Eigen::VectorXd &)
+                                 Eigen::VectorXd &, Eigen::VectorXd &)
     {
         return false;
     }
 
+    virtual void synchronizeIndices(int)
+    {
+    }
     virtual std::string getName() = 0;
     virtual Ptr clone() const = 0;
     virtual bool gaussNewton() const
@@ -249,6 +255,23 @@ struct IterativeLQR::BoundAuglagCostEntity : CostEntityBase
 
     void quadratize(VecConstRef x, VecConstRef u, int k, Eigen::MatrixXd &Q,
                     Eigen::MatrixXd &R, Eigen::MatrixXd &P) override;
+
+    bool quadratizeLocal(VecConstRef, VecConstRef, int,
+                         const ilqr::StateSpace *, const ilqr::StageGeometry &,
+                         Eigen::MatrixXd &, Eigen::MatrixXd &,
+                         Eigen::MatrixXd &, Eigen::VectorXd &,
+                         Eigen::VectorXd &) override
+    {
+        // Disabled penalties require neither ambient buffers nor geometry.
+        if (_rho != 0)
+        {
+            return false;
+        }
+        _q.setZero();
+        _r.setZero();
+        _cost_eval = 0;
+        return true;
+    }
 
     std::string getName();
     CostEntityBase::Ptr clone() const override
@@ -301,7 +324,8 @@ struct IterativeLQR::IntermediateCostEntity : CostEntityBase
     void quadratize(VecConstRef x, VecConstRef u, int k, Eigen::MatrixXd &Q,
                     Eigen::MatrixXd &R, Eigen::MatrixXd &P) override;
     bool quadratizeLocal(VecConstRef x, VecConstRef u, int k,
-                         const ilqr::StateSpace *space, MatConstRef retraction,
+                         const ilqr::StateSpace *space,
+                         const ilqr::StageGeometry &geometry,
                          Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
                          Eigen::MatrixXd &P, Eigen::VectorXd &q,
                          Eigen::VectorXd &r) override;
@@ -367,7 +391,8 @@ struct IterativeLQR::ManagedCostEntity : CostEntityBase
                       bool residual, int ns, int nu);
     CostEntityBase::Ptr clone() const override;
     bool quadratizeLocal(VecConstRef x, VecConstRef u, int k,
-                         const ilqr::StateSpace *space, MatConstRef retraction,
+                         const ilqr::StateSpace *space,
+                         const ilqr::StageGeometry &geometry,
                          Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
                          Eigen::MatrixXd &P, Eigen::VectorXd &q,
                          Eigen::VectorXd &r) override;
@@ -401,6 +426,7 @@ struct IterativeLQR::IntermediateCost
 
     std::vector<CostEntityBase::Ptr> items;
     std::shared_ptr<const ilqr::StateSpace> space;
+    std::shared_ptr<ilqr::StateSpaceWorkspace> geometry;
     double scale = 1.0;
 
   private:

@@ -7,6 +7,21 @@
 namespace horizon::ilqr
 {
 class StateSpace;
+/** Symbolic geometry is supplied by adapters associated with space types.
+ * Register custom adapters during setup, before compiling local derivatives.
+ * Unsupported types retain the ambient compatibility path. */
+struct StateSpaceSymbolicAdapter
+{
+    using Operation = std::function<bool(const StateSpace &, const casadi::MX &,
+                                         const casadi::MX &, casadi::MX &)>;
+    Operation integrate, difference;
+};
+void registerStateSpaceSymbolicAdapter(std::type_index space_type,
+                                       StateSpaceSymbolicAdapter adapter);
+bool symbolicRetraction(const StateSpace &, const casadi::MX &,
+                        const casadi::MX &, casadi::MX &);
+bool symbolicDifference(const StateSpace &, const casadi::MX &,
+                        const casadi::MX &, casadi::MX &);
 
 enum class LocalDerivativeKind
 {

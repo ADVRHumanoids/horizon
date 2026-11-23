@@ -27,6 +27,16 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
         std::string name;
         int offset;
         std::vector<int> node_to_batch;
+        std::function<void(const std::vector<int> &)> synchronize;
+        void synchronizeIndices(int N) override
+        {
+            node_to_batch.assign(N + 1, -1);
+            for (std::size_t i = 0; i < indices.size(); ++i)
+            {
+                node_to_batch.at(indices[i]) = i;
+            }
+            synchronize(indices);
+        }
         Ptr clone() const override
         {
             return std::make_shared<Entity>(*this);
@@ -50,10 +60,10 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
                 "batched cost requires tangent quadratization");
         }
         bool quadratizeLocal(VecConstRef, VecConstRef, int k,
-                             const ilqr::StateSpace *, MatConstRef,
-                             Eigen::MatrixXd &Q, Eigen::MatrixXd &,
-                             Eigen::MatrixXd &, Eigen::VectorXd &q,
-                             Eigen::VectorXd &) override
+                             const ilqr::StateSpace *,
+                             const ilqr::StageGeometry &, Eigen::MatrixXd &Q,
+                             Eigen::MatrixXd &, Eigen::MatrixXd &,
+                             Eigen::VectorXd &q, Eigen::VectorXd &) override
         {
             k = node_to_batch.at(k);
             _cost_eval = batch->value(k);
@@ -88,7 +98,25 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
         entity->node_to_batch[entity->indices[i]] = i;
         full = full && entity->indices[i] == int(i);
     }
-    _batched_costs.push_back({entity->batch, entity->indices, {}, full});
+    _batched_costs.push_back({entity->batch, name, entity->indices, {}, full});
+    entity->synchronize = [this, name](const std::vector<int> &updated)
+    {
+        for (auto &registration : _batched_costs)
+        {
+            if (registration.name != name)
+            {
+                continue;
+            }
+            registration.indices = updated;
+            registration.selected_states.resize(_ns, updated.size());
+            registration.full_horizon = updated.size() == std::size_t(_N + 1);
+            for (std::size_t i = 0; i < updated.size(); ++i)
+            {
+                registration.full_horizon =
+                    registration.full_horizon && updated[i] == int(i);
+            }
+        }
+    };
     _cost_map[name] = entity;
     _cost_values[name].setConstant(_N + 1,
                                    std::numeric_limits<double>::quiet_NaN());
@@ -112,6 +140,10 @@ void IterativeLQR::prepareEvaluationBatches(const Eigen::MatrixXd &states,
     }
     for (auto &registration : _batched_costs)
     {
+        if (registration.indices.empty())
+        {
+            continue;
+        }
         if (registration.full_horizon)
         {
             registration.batch->prepare(states, derivatives);
@@ -241,8 +273,7 @@ IterativeLQR::FunctionWorkspace::matchingTangent(const ilqr::StateSpace *space)
     const auto *product = tangent ? dynamic_cast<const ilqr::ProductSpace *>(
                                         &tangent->tangentInputSpace())
                                   : nullptr;
-    if (space && product && !function->hasJacobianProduct() &&
-        product->components().size() == 2 &&
+    if (space && product && product->components().size() == 2 &&
         product->components()[0].get() == space &&
         dynamic_cast<const ilqr::EuclideanSpace *>(
             product->components()[1].get()))
@@ -253,7 +284,7 @@ IterativeLQR::FunctionWorkspace::matchingTangent(const ilqr::StateSpace *space)
 }
 
 void IterativeLQR::FunctionWorkspace::linearizeLocal(
-    const ilqr::StateSpace *space, MatConstRef retraction, int nu)
+    const ilqr::StateSpace *space, const ilqr::StageGeometry &geometry, int nu)
 {
     if (local.is_valid())
     {
@@ -264,9 +295,9 @@ void IterativeLQR::FunctionWorkspace::linearizeLocal(
         dynamic_cast<ilqr::StageTangentLinearization *>(function.get());
     if (space && graph)
     {
-        localJac.resize(value.size(), retraction.cols() + nu);
-        graph->valueAndStageLinearization(z, *space, nu, retraction, value,
-                                          localJac);
+        localJac.resize(value.size(), geometry.tangentSize() + nu);
+        graph->valueAndStageLinearizationLazy(z, *space, nu, geometry, value,
+                                              localJac);
         return;
     }
     if (auto *tangent = matchingTangent(space))
@@ -274,10 +305,15 @@ void IterativeLQR::FunctionWorkspace::linearizeLocal(
         const auto &product = tangent->tangentInputSpace();
         tangentJac.resize(value.size(), product.tangentSize());
         tangent->valueAndTangentLinearization(z, value, tangentJac);
-        localJac = tangentJac.leftCols(retraction.cols() + nu);
+        localJac = tangentJac.leftCols(geometry.tangentSize() + nu);
         return;
     }
-    setDirections(retraction, nu);
+    if (dynamic_cast<ilqr::TangentLinearization *>(function.get()))
+    {
+        ilqr::CompatibilityDiagnostics::hit(
+            function.get(), ilqr::CompatibilityKind::AmbientBridge);
+    }
+    setDirections(geometry.retraction(), nu);
     function->valueAndJacobianProduct(z, directions, value, localJac);
 }
 
@@ -302,7 +338,15 @@ IterativeLQR::IterativeLQR(const ilqr::FunctionManager &manager,
         {
             _dyn[i].native->local = compiled;
         }
-        _dyn[i].native->function->setEvaluationContext(_evaluation_contexts[i]);
+        auto &w = *_dyn[i].native;
+        w.function->setEvaluationContext(_evaluation_contexts[i]);
+        w.function->registerDiagnostics(*_evaluation_contexts[i]->diagnostics,
+                                        w.spec.function.get());
+        if (auto graph = dynamic_cast<ilqr::StageTangentLinearization *>(
+                w.function.get()))
+        {
+            graph->prepareStage(*_space, _nu);
+        }
     }
 }
 
@@ -322,6 +366,10 @@ void IterativeLQR::validateIndices(const std::vector<int> &indices) const
 void IterativeLQR::stateEquality(int k, Eigen::MatrixXd &C,
                                  Eigen::VectorXd &h) const
 {
+    ilqr::CompatibilityDiagnostics::Scope diagnostic_scope(
+        _compatibility_diagnostics == "off"
+            ? nullptr
+            : _evaluation_contexts.at(k)->diagnostics.get());
     if (_x_lb.col(k).allFinite() && _x_lb.col(k).isApprox(_x_ub.col(k), 0))
     {
         C.resize(_nx, _nx);
@@ -342,8 +390,8 @@ void IterativeLQR::stateEquality(int k, Eigen::MatrixXd &C,
     {
         return;
     }
-    Eigen::MatrixXd Rx(_ns, _nx);
-    _space->retractionJacobian(state(k), Rx);
+    const auto &Rx =
+        _evaluation_contexts.at(k)->geometry->retraction(*_space, state(k));
     int row = 0;
     for (int i = 0; i < _ns; ++i)
     {
@@ -536,7 +584,7 @@ void IterativeLQR::ManagedCostEntity::quadratize(VecConstRef x, VecConstRef u,
 
 bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
     VecConstRef x, VecConstRef u, int k, const ilqr::StateSpace *space,
-    MatConstRef retraction, Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
+    const ilqr::StageGeometry &geometry, Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
     Eigen::MatrixXd &P, Eigen::VectorXd &q, Eigen::VectorXd &r)
 {
     auto *tangent = !residual && !workspace->local.is_valid()
@@ -556,11 +604,11 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
     w.setInput(x, u, k, param);
     if (graph)
     {
-        const int nx = retraction.cols(), nu = u.size();
+        const int nx = geometry.tangentSize(), nu = u.size();
         w.localGradient.resize(nx + nu);
         w.localHess.resize(nx + nu, nx + nu);
-        graph->valueAndStageQuadratic(w.z, *space, nu, retraction, w.value,
-                                      w.localGradient, w.localHess);
+        graph->valueAndStageQuadraticLazy(w.z, *space, nu, geometry, w.value,
+                                          w.localGradient, w.localHess);
         Q += w.localHess.topLeftCorner(nx, nx);
         R += w.localHess.bottomRightCorner(nu, nu);
         P += w.localHess.bottomLeftCorner(nu, nx);
@@ -571,7 +619,7 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
     }
     if (tangent)
     {
-        const int nx = retraction.cols(), nu = u.size();
+        const int nx = geometry.tangentSize(), nu = u.size();
         const int nt = tangent->tangentInputSpace().tangentSize();
         w.tangentJac.resize(w.value.size(), nt);
         w.tangentHess.resize(nt, nt);
@@ -588,7 +636,7 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
     if (!residual)
     {
         w.evaluateLocal();
-        const int nx = retraction.cols(), nu = u.size();
+        const int nx = geometry.tangentSize(), nu = u.size();
         const auto hessian = w.local.getOutput(2);
         Q += hessian.topLeftCorner(nx, nx);
         R += hessian.bottomRightCorner(nu, nu);
@@ -603,9 +651,9 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
         utils::Timer derivative_timer("quadratize_derivatives_" + name,
                                       on_timer_toc);
 #endif
-        w.linearizeLocal(space, retraction, u.size());
+        w.linearizeLocal(space, geometry, u.size());
     }
-    const auto Jx = w.localJac.leftCols(retraction.cols());
+    const auto Jx = w.localJac.leftCols(geometry.tangentSize());
     const auto Ju = w.localJac.rightCols(u.size());
     Q.noalias() += Jx.transpose() * Jx;
     R.noalias() += Ju.transpose() * Ju;
@@ -617,7 +665,7 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
 }
 void IterativeLQR::ConstraintEntity::linearizeLocal(
     VecConstRef x, VecConstRef u, int k, const ilqr::StateSpace *space,
-    MatConstRef retraction)
+    const ilqr::StageGeometry &geometry)
 {
 #ifdef HORIZON_PROFILING
     utils::Timer timer("linearize_" + name + "_inner", on_timer_toc);
@@ -628,9 +676,9 @@ void IterativeLQR::ConstraintEntity::linearizeLocal(
     {
         auto &w = *native;
         w.setInput(x, u, k, param);
-        w.linearizeLocal(space, retraction, u.size());
+        w.linearizeLocal(space, geometry, u.size());
         _hvalue = w.value - desired;
-        nativeC = w.localJac.leftCols(retraction.cols());
+        nativeC = w.localJac.leftCols(geometry.tangentSize());
         nativeD = w.localJac.rightCols(u.size());
     }
     else
@@ -640,7 +688,7 @@ void IterativeLQR::ConstraintEntity::linearizeLocal(
         set_param_inputs(param, k, local);
         local.call();
         _hvalue = local.getOutput(0).col(0) - desired;
-        nativeC = local.getOutput(1).leftCols(retraction.cols());
+        nativeC = local.getOutput(1).leftCols(geometry.tangentSize());
         nativeD = local.getOutput(1).rightCols(u.size());
     }
 }

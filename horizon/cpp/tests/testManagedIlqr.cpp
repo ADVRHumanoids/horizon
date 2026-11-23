@@ -79,6 +79,28 @@ struct IterativeLQRTestAccess
     using CasadiCost = IterativeLQR::IntermediateCostEntity;
     using Cost = IterativeLQR::IntermediateCost;
     using Constraints = IterativeLQR::Constraint;
+    static Cost &stageCost(IterativeLQR &solver, int k)
+    {
+        return solver._cost.at(k);
+    }
+    static std::size_t retractions(const IterativeLQR &solver)
+    {
+        std::size_t count = 0;
+        for (const auto &context : solver._evaluation_contexts)
+        {
+            count += context->geometry->retractionComputations();
+        }
+        return count;
+    }
+    static std::size_t projections(const IterativeLQR &solver)
+    {
+        std::size_t count = 0;
+        for (const auto &context : solver._evaluation_contexts)
+        {
+            count += context->geometry->projectionComputations();
+        }
+        return count;
+    }
     static Dynamics &dynamics(IterativeLQR &solver)
     {
         return solver._dyn.at(0);
@@ -160,6 +182,10 @@ struct IterativeLQRTestAccess
             EXPECT_LT((a._constraint[k].h() - b._constraint[k].h()).norm(),
                       1e-10);
         }
+    }
+    static void backward(IterativeLQR &solver)
+    {
+        solver.backward_pass();
     }
     static void compareSteps(IterativeLQR &a, IterativeLQR &b)
     {
@@ -1172,7 +1198,7 @@ TEST(ManagedIlqr, ArbitraryMultiplicativeStateOperations)
     }
 }
 
-TEST(ManagedIlqr, QuaternionShootingWithInfeasibleNodes)
+static void checkQuaternionShooting(const std::vector<std::string> &strategies)
 {
     auto space = std::make_shared<QuaternionSpace>();
     auto skew = [](const Eigen::Vector3d &v)
@@ -1229,7 +1255,7 @@ TEST(ManagedIlqr, QuaternionShootingWithInfeasibleNodes)
     space->neutral(start);
     rotation << .7, -.5, .4;
     space->integrate(start, rotation, goal);
-    for (const std::string strategy : {"legacy", "lm_merit", "filter_sqp"})
+    for (const std::string &strategy : strategies)
     {
         Matrix reference;
         for (int kkt : {0, 1})
@@ -1278,6 +1304,15 @@ TEST(ManagedIlqr, QuaternionShootingWithInfeasibleNodes)
             }
         }
     }
+}
+
+TEST(ManagedIlqr, QuaternionShootingWithInfeasibleNodes)
+{
+    checkQuaternionShooting({"legacy"});
+}
+TEST(ManagedIlqr, QuaternionShootingWithAlternativeGlobalization)
+{
+    checkQuaternionShooting({"lm_merit", "filter_sqp"});
 }
 
 TEST(ManagedIlqr, WorkerExceptionsReachCallerAndWorkersStop)
@@ -1471,4 +1506,267 @@ TEST(ManagedIlqr, LineSearchBacktracksAfterNumericalEvaluationFailure)
     EXPECT_FALSE(exhausted.solve(1));
     EXPECT_TRUE(saw_rejection);
     EXPECT_DOUBLE_EQ(exhausted.input(0)(0), 10);
+}
+
+namespace
+{
+class QuadraticBatch final : public BatchedCost
+{
+  public:
+    std::unique_ptr<BatchedCost> clone() const override
+    {
+        return std::make_unique<QuadraticBatch>();
+    }
+    int stateSize() const override
+    {
+        return 1;
+    }
+    int tangentSize() const override
+    {
+        return 1;
+    }
+    void prepare(MatrixInput states, bool) override
+    {
+        if (!states.cols())
+        {
+            throw std::logic_error("empty batch must not be prepared");
+        }
+        selected = states;
+    }
+    double value(int k) const override
+    {
+        return .5 * selected.col(k).squaredNorm();
+    }
+    Input gradient(int k) const override
+    {
+        return selected.col(k);
+    }
+    Input packedHessian(int) const override
+    {
+        return one;
+    }
+
+  private:
+    Matrix selected;
+    Vector one = Vector::Ones(1);
+};
+} // namespace
+TEST(ManagedIlqr,
+     BatchedCostsSynchronizeReorderedFullEmptyAndRestoredSelections)
+{
+    auto x = casadi::SX::sym("x"), u = casadi::SX::sym("u");
+    casadi::Function dynamics("batch_dyn", {x, u}, {x + u}, {"x", "u"}, {"f"});
+    IterativeLQR solver(dynamics, 3, {{"ilqr.codegen_enabled", 0}});
+    Matrix states(1, 4);
+    states << 1., 2., 4., 8.;
+    solver.setStateInitialGuess(states);
+    solver.setInputInitialGuess(Matrix::Zero(1, 3));
+    QuadraticBatch batch;
+    solver.setBatchedCost({0, 2}, "batch", batch);
+    for (const std::vector<int> indices :
+         {std::vector<int>{3, 1}, {0, 1, 2, 3}, {}, {2, 0}})
+    {
+        solver.setIndices("batch", indices);
+        solver.updateIndices();
+        horizon::IterativeLQRTestAccess::sweep(solver);
+        for (int k = 0; k < 4; ++k)
+        {
+            auto &cost = horizon::IterativeLQRTestAccess::stageCost(solver, k);
+            const bool selected =
+                std::find(indices.begin(), indices.end(), k) != indices.end();
+            const double scale = k < 3 ? 1. / 3 : 1.;
+            EXPECT_NEAR(cost.q()[0], selected ? scale * states(0, k) : 0.,
+                        1e-14);
+            EXPECT_NEAR(cost.Q()(0, 0), selected ? scale : 0., 1e-14);
+        }
+    }
+}
+
+TEST(ManagedIlqr, TerminalUsesLastControlAndConsumesStateDerivatives)
+{
+    auto x = casadi::SX::sym("x"), u = casadi::SX::sym("u");
+    casadi::Function dynamics("terminal_dyn", {x, u}, {x + u}, {"x", "u"},
+                              {"f"});
+    casadi::Function terminal("terminal_with_u", {x, u},
+                              {.5 * x * x + x * u + u * u}, {"x", "u"}, {"l"});
+    for (int threads : {0, 2})
+    {
+        IterativeLQR solver(dynamics, 3,
+                            {{"ilqr.n_threads", threads},
+                             {"ilqr.codegen_enabled", 0},
+                             {"ilqr.huu_reg", .01}});
+        solver.setFinalCost(terminal);
+        solver.setStateInitialGuess(Matrix::Constant(1, 4, 2.));
+        Matrix controls(1, 3);
+        controls << -.2, .4, .7;
+        solver.setInputInitialGuess(controls);
+        horizon::IterativeLQRTestAccess::sweep(solver);
+        auto &cost = horizon::IterativeLQRTestAccess::stageCost(solver, 3);
+        EXPECT_NEAR(cost.q()[0], 2.7, 1e-14);
+        EXPECT_NEAR(cost.Q()(0, 0), 1., 1e-14);
+        EXPECT_NEAR(
+            cost.evaluate(Vector::Constant(1, 2.), Vector::Constant(1, .7), 3),
+            2. + 1.4 + .49, 1e-14);
+        // The API permits these derivatives, but terminal backward
+        // initialization uses Q/q only; it does not optimize terminal u.
+        EXPECT_NEAR(cost.r()[0], 3.4, 1e-14);
+        EXPECT_NEAR(cost.P()(0, 0), 1., 1e-14);
+        casadi::Function fixedControl("terminal_fixed_u", {x, u},
+                                      {.5 * x * x + .7 * x + .49}, {"x", "u"},
+                                      {"l"});
+        IterativeLQR reference(dynamics, 3,
+                               {{"ilqr.n_threads", threads},
+                                {"ilqr.codegen_enabled", 0},
+                                {"ilqr.huu_reg", .01}});
+        reference.setFinalCost(fixedControl);
+        reference.setStateInitialGuess(Matrix::Constant(1, 4, 2.));
+        reference.setInputInitialGuess(controls);
+        for (auto *candidate : {&solver, &reference})
+        {
+            candidate->fixInitialState(Vector::Constant(1, 2.));
+            horizon::IterativeLQRTestAccess::sweep(*candidate);
+            horizon::IterativeLQRTestAccess::backward(*candidate);
+        }
+        // Equal terminal values and state derivatives must give the same
+        // backward step despite different terminal control derivatives.
+        horizon::IterativeLQRTestAccess::compareSteps(solver, reference);
+    }
+}
+
+TEST(ManagedIlqr, CompatibilityDiagnosticsAreDeduplicatedAndNumericallyInert)
+{
+    auto makeSpace = []
+    {
+        return std::make_shared<CallbackStateSpace>(
+            Vector::Ones(1), 1,
+            [](Input x, Input d, VectorOutput y)
+            {
+                y[0] = x[0] * std::exp(d[0]);
+            },
+            [](Input x, Input y, VectorOutput d)
+            {
+                d[0] = std::log(y[0] / x[0]);
+            });
+    };
+    auto x = casadi::SX::sym("x"), u = casadi::SX::sym("u");
+    casadi::Function dynamics("diag_dyn", {x, u}, {x * exp(u)}, {"x", "u"},
+                              {"f"});
+    for (int threads : {0, 2})
+    {
+        IterativeLQR quiet(
+            dynamics, 3,
+            {{"ilqr.n_threads", threads},
+             {"ilqr.codegen_enabled", 0},
+             {"ilqr.compatibility_diagnostics", std::string("off")}},
+            makeSpace());
+        IterativeLQR diagnostics(
+            dynamics, 3,
+            {{"ilqr.n_threads", threads}, {"ilqr.codegen_enabled", 0}},
+            makeSpace());
+        for (auto *solver : {&quiet, &diagnostics})
+        {
+            solver->setStateInitialGuess(Matrix::Constant(1, 4, 1.2));
+            solver->setInputInitialGuess(Matrix::Constant(1, 3, .1));
+        }
+        testing::internal::CaptureStderr();
+        horizon::IterativeLQRTestAccess::sweep(diagnostics);
+        auto first = testing::internal::GetCapturedStderr();
+        EXPECT_NE(first.find("numerical"), std::string::npos);
+        auto counters = diagnostics.compatibilitySummary();
+        EXPECT_FALSE(counters.empty());
+        testing::internal::CaptureStderr();
+        horizon::IterativeLQRTestAccess::sweep(diagnostics);
+        EXPECT_TRUE(testing::internal::GetCapturedStderr().empty());
+        auto repeated = diagnostics.compatibilitySummary();
+        ASSERT_EQ(counters.size(), repeated.size());
+        for (std::size_t i = 0; i < counters.size(); ++i)
+        {
+            if (counters[i].kind == CompatibilityKind::LocalCompilation)
+            {
+                // Setup failures are recorded once; runtime fallback uses
+                // (for example legacy dynamics) are counted on every sweep.
+                EXPECT_TRUE(repeated[i].count == counters[i].count ||
+                            repeated[i].count == 2 * counters[i].count);
+            }
+            else
+            {
+                EXPECT_EQ(repeated[i].count, 2 * counters[i].count);
+            }
+        }
+        horizon::IterativeLQRTestAccess::sweep(quiet);
+        EXPECT_TRUE(quiet.compatibilitySummary().empty());
+        horizon::IterativeLQRTestAccess::compareSweeps(quiet, diagnostics);
+    }
+    EXPECT_THROW(IterativeLQR(dynamics, 3,
+                              {{"ilqr.compatibility_diagnostics",
+                                std::string("invalid")}}),
+                 std::invalid_argument);
+}
+
+namespace
+{
+class TangentEffort final : public TangentFunction
+{
+  public:
+    explicit TangentEffort(std::shared_ptr<const StateSpace> state)
+        : TangentFunction(std::make_shared<ProductSpace>(
+                              std::vector<std::shared_ptr<const StateSpace>>{
+                                  state, std::make_shared<EuclideanSpace>(2)}),
+                          1),
+          _state(std::move(state))
+    {
+    }
+    std::unique_ptr<Function> clone() const override
+    {
+        return std::make_unique<TangentEffort>(_state);
+    }
+
+  private:
+    void evaluateImpl(Input z, VectorOutput y) override
+    {
+        y[0] = z[1];
+    }
+    void tangentJacobian(Input, MatrixOutput jac) override
+    {
+        jac << 0, 1, 0;
+    }
+    std::shared_ptr<const StateSpace> _state;
+};
+} // namespace
+TEST(ManagedIlqr, FullyDirectSweepRequestsNoCompatibilityGeometry)
+{
+    auto space = std::make_shared<CallbackStateSpace>(
+        Vector::Ones(1), 1,
+        [](Input x, Input d, VectorOutput y)
+        {
+            y[0] = x[0] * std::exp(d[0]);
+        },
+        [](Input x, Input y, VectorOutput d)
+        {
+            d[0] = std::log(y[0] / x[0]);
+        });
+    SymbolicFunctionManager manager;
+    manager.add("dyn", std::make_shared<MultiplicativeDynamics>(space),
+                {{"p", 1}});
+    auto x = casadi::MX::sym("x"), u = casadi::MX::sym("u"),
+         p = casadi::MX::sym("p");
+    manager.add("effort", std::make_shared<TangentEffort>(space), {{"p", 1}});
+    for (int threads : {0, 2})
+    {
+        IterativeLQR solver(
+            manager, "dyn", 4,
+            {{"ilqr.n_threads", threads},
+             {"ilqr.compatibility_diagnostics", std::string("off")}},
+            space);
+        solver.setIndices("dfl_cost", {});
+        solver.setIndices("dfl_cost_final", {});
+        solver.updateIndices();
+        solver.setResidual(horizon::Nodes::all(), manager, "effort");
+        solver.setParameterValue("p", Matrix::Constant(1, 5, .05));
+        solver.setStateInitialGuess(Matrix::Constant(1, 5, 1.2));
+        solver.setInputInitialGuess(Matrix::Constant(1, 4, .1));
+        horizon::IterativeLQRTestAccess::sweep(solver);
+        EXPECT_EQ(horizon::IterativeLQRTestAccess::retractions(solver), 0u);
+        EXPECT_EQ(horizon::IterativeLQRTestAccess::projections(solver), 0u);
+    }
 }

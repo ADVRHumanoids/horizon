@@ -1,5 +1,6 @@
 #include "horizon/pinocchio_robot.h"
 #include <Eigen/Geometry>
+#include <Eigen/LU>
 #include <gtest/gtest.h>
 #include <pinocchio/algorithm/aba.hpp>
 #include <pinocchio/algorithm/center-of-mass.hpp>
@@ -295,4 +296,111 @@ TEST(NativeRobot, QdotCompositePlanarContinuousAndSphericalJoints)
                        pin::integrate(*model, q, (-1e-7 * v).eval())) /
         (2e-7);
     EXPECT_LT((value - expected).norm(), 1e-8);
+}
+
+TEST(NativeRobot, CombinedDynamicsRemoveRedundantNominalAlgorithms)
+{
+    Robot robot;
+    PinocchioRobotFunction aba(robot.model, robot.space,
+                               RobotQuantity::ForwardDynamics);
+    Vector input = inputFor(robot, RobotQuantity::ForwardDynamics, aba);
+    Vector value(aba.outputSize()), independent(value.size());
+    Matrix jac(value.size(), aba.tangentInputSpace().tangentSize());
+    for (int i = 0; i < 3; ++i)
+    {
+        input.tail(robot.model->nv).array() += .13;
+        auto before = aba.dynamicsCounters();
+        aba.valueAndTangentLinearization(input, value, jac);
+        EXPECT_EQ(aba.dynamicsCounters().aba_values, before.aba_values);
+        EXPECT_EQ(aba.dynamicsCounters().aba_derivatives,
+                  before.aba_derivatives + 1);
+        pin::Data data(*robot.model);
+        independent = pin::aba(*robot.model, data, input.head(robot.model->nq),
+                               input.segment(robot.model->nq, robot.model->nv),
+                               input.tail(robot.model->nv));
+        EXPECT_LT((value - independent).norm(), 1e-12);
+        aba.evaluate(input, independent);
+        EXPECT_EQ(aba.dynamicsCounters().aba_values, before.aba_values + 1);
+        EXPECT_EQ(aba.dynamicsCounters().aba_derivatives,
+                  before.aba_derivatives + 1);
+    }
+    for (auto contacts :
+         {std::vector<ContactSpec>{}, std::vector<ContactSpec>{{"foot", 3}},
+          std::vector<ContactSpec>{{"foot", 6}}})
+    {
+        PinocchioContactDynamics contact(robot.model, robot.space, contacts);
+        Vector z(contact.inputSize());
+        z << robot.q, robot.v, robot.tau;
+        Vector combined(contact.outputSize()), separate(combined.size());
+        Matrix J(combined.size(), contact.tangentInputSpace().tangentSize());
+        for (int i = 0; i < 3; ++i)
+        {
+            z.tail(robot.model->nv).array() += .17;
+            auto before = contact.dynamicsCounters();
+            contact.valueAndTangentLinearization(z, combined, J);
+            EXPECT_EQ(contact.dynamicsCounters().contact_kkt_factorizations,
+                      before.contact_kkt_factorizations + 1);
+            contact.evaluate(z, separate);
+            EXPECT_LT((combined - separate).norm(), 1e-12);
+            EXPECT_EQ(contact.dynamicsCounters().contact_kkt_factorizations,
+                      before.contact_kkt_factorizations + 2);
+        }
+        checkJacobian(contact, z, 2e-5);
+    }
+}
+
+TEST(NativeRobot, AnalyticalDefectTransportMatchesCertifiedDenseSolve)
+{
+    Robot robot;
+    auto velocities = std::make_shared<EuclideanSpace>(robot.model->nv);
+    ProductSpace space({robot.space, velocities});
+    const int nt = space.tangentSize();
+    Vector stored(space.stateSize()), predicted(stored.size());
+    stored << robot.q, robot.v;
+    for (double scale : {0., .3, 1.5, 3.})
+    {
+        Vector delta = scale * Vector::LinSpaced(nt, -.35, .4);
+        if (scale == 3.)
+        {
+            delta.segment<3>(3) =
+                delta.segment<3>(3).normalized() * (std::acos(-1.) - 1e-7);
+        }
+        space.integrate(stored, delta, predicted);
+        for (bool negative : {false, true})
+        {
+            if (negative)
+            {
+                predicted.segment<4>(3) *= -1;
+            }
+            Vector gap(nt), defect(nt);
+            Matrix from(nt, nt), to(nt, nt), transport(nt, nt);
+            space.linearizeDefect(stored, predicted, gap, from, to, transport,
+                                  defect);
+            Matrix dense = -from.fullPivLu().solve(to);
+            EXPECT_LT((transport - dense).norm(), 2e-12);
+            EXPECT_LT((defect + from.fullPivLu().solve(gap)).norm(), 2e-12);
+            Matrix A = Matrix::Random(nt, nt), B = Matrix::Random(nt, 4);
+            Matrix expectedA = dense * A, expectedB = dense * B;
+            space.applyDefectTransport(stored, predicted, gap, transport, A, B);
+            EXPECT_LT((A - expectedA).norm(), 3e-12);
+            EXPECT_LT((B - expectedB).norm(), 3e-12);
+        }
+    }
+}
+
+TEST(NativeRobot, OffManifoldStorageRetainsGenericTransportApplication)
+{
+    Robot robot;
+    Vector stored = robot.q, predicted = robot.q,
+           gap = Vector::Zero(robot.model->nv);
+    stored.segment<4>(3) *= 1.2;
+    Matrix transport = Matrix::Random(robot.model->nv, robot.model->nv);
+    EXPECT_FALSE(
+        robot.space->defectTransport(stored, predicted, gap, transport));
+    Matrix A = Matrix::Random(robot.model->nv, 5),
+           B = Matrix::Random(robot.model->nv, 2);
+    Matrix expectedA = transport * A, expectedB = transport * B;
+    robot.space->applyDefectTransport(stored, predicted, gap, transport, A, B);
+    EXPECT_LT((A - expectedA).norm(), 1e-14);
+    EXPECT_LT((B - expectedB).norm(), 1e-14);
 }

@@ -1,6 +1,7 @@
 #ifndef HORIZON_ILQR_FUNCTION_H
 #define HORIZON_ILQR_FUNCTION_H
 
+#include "compatibility_diagnostics.h"
 #include <Eigen/Core>
 #include <functional>
 #include <map>
@@ -20,6 +21,8 @@ using VectorOutput = Eigen::Ref<Vector>;
 using MatrixOutput = Eigen::Ref<Matrix>;
 using MatrixInput = Eigen::Ref<const Matrix>;
 class EvaluationContext;
+class StateSpaceWorkspace;
+class CompatibilityDiagnostics;
 
 /** Numerical failure at an otherwise correctly sized input. Line search may
  * retry a shorter step; failures at the accepted iterate still propagate. */
@@ -49,6 +52,11 @@ class Function
         return _output_size;
     }
     virtual std::unique_ptr<Function> clone() const = 0;
+    virtual void registerDiagnostics(CompatibilityDiagnostics &diagnostics,
+                                     const void *identity = nullptr)
+    {
+        diagnostics.registerIdentity(this, identity);
+    }
     virtual bool hasHessian() const
     {
         return false;
@@ -96,6 +104,9 @@ class Function
 class EvaluationContext
 {
   public:
+    EvaluationContext();
+    std::shared_ptr<StateSpaceWorkspace> geometry;
+    std::shared_ptr<CompatibilityDiagnostics> diagnostics;
     std::shared_ptr<Function>
     share(const std::shared_ptr<const Function> &function);
     /** Share an arbitrary node-local backend workspace between native

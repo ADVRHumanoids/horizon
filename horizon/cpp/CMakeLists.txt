@@ -1,4 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
+# A wrapper as the project C++ compiler would send every host source/link to
+# nvcc, even when Kokkos is disabled. CUDA gets its own compiler below.
+set(horizon_cxx_compiler "${CMAKE_CXX_COMPILER}")
+if(NOT horizon_cxx_compiler)
+    set(horizon_cxx_compiler "$ENV{CXX}")
+endif()
+if(horizon_cxx_compiler MATCHES "nvcc_wrapper|(^|/)nvcc$")
+    message(FATAL_ERROR "Use a host CMAKE_CXX_COMPILER (g++/clang++), not nvcc_wrapper/nvcc. Configure a fresh build or clear the old compiler cache; select nvcc with CMAKE_CUDA_COMPILER and its host compiler with CMAKE_CUDA_HOST_COMPILER.")
+endif()
 project(horizon LANGUAGES CXX)
 include(CTest)
 
@@ -48,8 +57,11 @@ add_library(ilqr STATIC
     src/iterate_filter.cpp
     src/ilqr_function.cpp
     src/ilqr_casadi_function.cpp
+    src/ilqr_compatibility_diagnostics.cpp
+    src/ilqr_state_space_workspace.cpp
     src/ilqr_state_space.cpp
     src/ilqr_managed.cpp
+    src/ilqr_symbolic_geometry.cpp
     src/ilqr_symbolic.cpp
     src/collision.cpp
     src/collision_clearance.cpp
@@ -74,23 +86,47 @@ if(HORIZON_WITH_OPENVDB)
 endif()
 
 if(HORIZON_WITH_KOKKOS)
-    find_package(Kokkos 4 REQUIRED)
-    target_sources(ilqr PRIVATE src/kokkos_collision.cpp src/device_collision.cpp src/kokkos_runtime.cpp)
-    target_link_libraries(ilqr Kokkos::kokkos)
-    target_compile_definitions(ilqr PUBLIC HORIZON_WITH_KOKKOS=1)
-    if(Kokkos_ENABLE_CUDA AND CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper")
-        # Eigen/Pinocchio/CasADi solver code remains host-only. Avoid NVCC's
-        # device analysis of those large template translation units.
-        if(HORIZON_WITH_OPENVDB)
-            target_compile_options(horizon_mesh_to_sdf PRIVATE --host-only)
+    # Suppress Kokkos's global C++ compiler/link launcher, including for CUDA
+    # installations built in the traditional nvcc_wrapper mode.
+    set(Kokkos_LAUNCH_COMPILER OFF)
+    find_package(Kokkos 4 REQUIRED COMPONENTS separable_compilation)
+    include(cmake/HorizonKokkos.cmake)
+    # Only these portable Kokkos sources instantiate device kernels (runtime
+    # initialization shares the collision device unit behind an opaque API).
+    # They form a separate library, so ilqr stays host-only: Kokkos is a
+    # PRIVATE dependency and its include directories, compile definitions and
+    # CUDA flags never reach consumers. Public headers are Kokkos-free; only
+    # the link line (static archives, CUDA runtime) propagates, and only to
+    # targets that link horizon_kokkos.
+    add_library(horizon_kokkos STATIC src/kokkos_collision.cpp src/device_collision.cpp)
+    horizon_kokkos_device_sources(src/kokkos_collision.cpp src/device_collision.cpp)
+    target_link_libraries(horizon_kokkos PUBLIC ilqr PRIVATE Kokkos::kokkos)
+    target_compile_definitions(horizon_kokkos PUBLIC HORIZON_WITH_KOKKOS=1)
+    if(Kokkos_ENABLE_CUDA)
+        if(CMAKE_VERSION VERSION_LESS 3.18)
+            message(FATAL_ERROR "CUDA builds require CMake 3.18 or newer for CUDA C++20 support")
         endif()
-        get_target_property(ilqr_sources ilqr SOURCES)
-        foreach(source IN LISTS ilqr_sources)
-            if(NOT source MATCHES "(kokkos_collision|device_collision|kokkos_runtime)\\.cpp$")
-                set_source_files_properties(${source} PROPERTIES COMPILE_OPTIONS "--host-only")
-            endif()
-        endforeach()
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES ${Kokkos_CUDA_ARCHITECTURES})
+        endif()
+        enable_language(CUDA)
+        set(CMAKE_CUDA_STANDARD 20)
+        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        if(NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+            set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+        endif()
+        horizon_kokkos_native_cuda_options(Kokkos::kokkoscore Kokkos::kokkoscontainers
+            Kokkos::kokkosalgorithms Kokkos::kokkossimd Kokkos::kokkos)
+        set_target_properties(horizon_kokkos PROPERTIES LINKER_LANGUAGE CXX CUDA_STANDARD 20
+            CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+        if(Kokkos_ENABLE_CUDA_RELOCATABLE_DEVICE_CODE)
+            # Resolve device symbols inside the archive: consumers link with
+            # the host compiler and need no device-link step of their own.
+            set_target_properties(horizon_kokkos PROPERTIES CUDA_SEPARABLE_COMPILATION ON
+                CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+        endif()
     endif()
+    install(TARGETS horizon_kokkos DESTINATION lib)
 endif()
 
 # sqp library
@@ -121,8 +157,8 @@ if(HORIZON_WITH_PINOCCHIO)
     target_sources(pyilqr PRIVATE src/pyilqr_pinocchio.cpp)
 endif()
 target_link_libraries(pyilqr PUBLIC ilqr)
-if(HORIZON_WITH_KOKKOS AND Kokkos_ENABLE_CUDA AND CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper")
-    target_compile_options(pyilqr PRIVATE --host-only)
+if(HORIZON_WITH_KOKKOS)
+    target_link_libraries(pyilqr PUBLIC horizon_kokkos)
 endif()
 
 if(BUILD_TESTING)
@@ -208,9 +244,6 @@ foreach(lesson IN ITEMS 01_symbolic 02_parameters)
 add_executable(native_${lesson} examples/${lesson}.cpp)
 target_link_libraries(native_${lesson} PRIVATE ilqr)
 target_include_directories(native_${lesson} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-if(HORIZON_WITH_KOKKOS AND Kokkos_ENABLE_CUDA AND CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper")
-    target_compile_options(native_${lesson} PRIVATE --host-only)
-endif()
 if(BUILD_TESTING)
     add_test(NAME native_${lesson} COMMAND native_${lesson})
     if(HORIZON_BUILD_PYTHON)
@@ -242,9 +275,6 @@ if(HORIZON_WITH_PINOCCHIO)
     add_executable(native_${lesson} examples/${lesson}.cpp)
     target_link_libraries(native_${lesson} PRIVATE ilqr pinocchio::pinocchio)
     target_include_directories(native_${lesson} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-    if(HORIZON_WITH_KOKKOS AND Kokkos_ENABLE_CUDA AND CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper")
-        target_compile_options(native_${lesson} PRIVATE --host-only)
-    endif()
     if(BUILD_TESTING)
         add_test(NAME native_${lesson} COMMAND native_${lesson})
         if(HORIZON_BUILD_PYTHON)
@@ -266,11 +296,8 @@ if(HORIZON_WITH_PINOCCHIO)
     endif()
     if(HORIZON_WITH_KOKKOS)
         add_executable(native_11_accelerated_collision examples/11_accelerated_collision.cpp)
-        target_link_libraries(native_11_accelerated_collision PRIVATE ilqr pinocchio::pinocchio Kokkos::kokkos)
+        target_link_libraries(native_11_accelerated_collision PRIVATE horizon_kokkos pinocchio::pinocchio)
         target_include_directories(native_11_accelerated_collision PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-        if(Kokkos_ENABLE_CUDA AND CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper")
-            target_compile_options(native_11_accelerated_collision PRIVATE --host-only)
-        endif()
         if(BUILD_TESTING)
             add_test(NAME native_11_accelerated_collision COMMAND native_11_accelerated_collision)
             set_tests_properties(native_11_accelerated_collision PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
@@ -290,9 +317,6 @@ if(HORIZON_WITH_PINOCCHIO)
         add_executable(native_06_environment_mesh examples/06_environment_mesh.cpp)
         target_link_libraries(native_06_environment_mesh PRIVATE ilqr pinocchio::pinocchio)
         target_include_directories(native_06_environment_mesh PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
-        if(HORIZON_WITH_KOKKOS AND Kokkos_ENABLE_CUDA AND CMAKE_CXX_COMPILER MATCHES "nvcc_wrapper")
-            target_compile_options(native_06_environment_mesh PRIVATE --host-only)
-        endif()
         if(BUILD_TESTING)
             set(example_mesh_sdf "${CMAKE_CURRENT_BINARY_DIR}/example_obstacle.vdb")
             add_test(NAME native_mesh_sdf_setup COMMAND horizon_mesh_to_sdf
@@ -314,6 +338,9 @@ if(HORIZON_WITH_PINOCCHIO)
     endif()
     add_executable(kyon_collision_example src/kyon_collision_example.cpp)
     target_link_libraries(kyon_collision_example PRIVATE ilqr pinocchio::pinocchio)
+    if(HORIZON_WITH_KOKKOS)
+        target_link_libraries(kyon_collision_example PRIVATE horizon_kokkos)
+    endif()
     install(TARGETS kyon_collision_example RUNTIME DESTINATION bin)
 endif()
 add_executable(ilqr_mixed_example src/ilqr_mixed_example.cpp)

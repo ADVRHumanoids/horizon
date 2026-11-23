@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -17,7 +18,7 @@
 #include <sstream>
 #ifdef HORIZON_WITH_KOKKOS
 #include "horizon/kokkos_collision.h"
-#include <Kokkos_Core.hpp>
+#include "horizon/kokkos_runtime.h"
 #endif
 
 #include <tuple>
@@ -57,18 +58,33 @@ class TimedCollision final : public Function
   private:
     void evaluateImpl(Input x, VectorOutput y) override
     {
+        if (!instrumented)
+        {
+            inner->evaluate(x, y);
+            return;
+        }
         const auto t = Clock::now();
         inner->evaluate(x, y);
         record(t, false);
     }
     void jacobianImpl(Input x, MatrixOutput j) override
     {
+        if (!instrumented)
+        {
+            inner->jacobian(x, j);
+            return;
+        }
         const auto t = Clock::now();
         inner->jacobian(x, j);
         record(t, true);
     }
     void valueAndJacobianImpl(Input x, VectorOutput y, MatrixOutput j) override
     {
+        if (!instrumented)
+        {
+            inner->valueAndJacobian(x, y, j);
+            return;
+        }
         const auto t = Clock::now();
         inner->valueAndJacobian(x, y, j);
         record(t, true);
@@ -76,6 +92,11 @@ class TimedCollision final : public Function
     void valueAndJacobianProductImpl(Input x, MatrixInput d, VectorOutput y,
                                      MatrixOutput p) override
     {
+        if (!instrumented)
+        {
+            inner->valueAndJacobianProduct(x, d, y, p);
+            return;
+        }
         const auto t = Clock::now();
         inner->valueAndJacobianProduct(x, d, y, p);
         record(t, true);
@@ -90,6 +111,8 @@ class TimedCollision final : public Function
         (derivative ? counts->products : counts->values)
             .fetch_add(1, std::memory_order_relaxed);
     }
+    const bool instrumented =
+        std::getenv("HORIZON_BENCH_INSTRUMENT") != nullptr;
     std::shared_ptr<const Function> prototype;
     std::unique_ptr<Function> inner;
     std::shared_ptr<Counters> counts;
@@ -469,7 +492,7 @@ prepareKinematics(SymbolicFunctionManager &manager, const casadi::MX &q,
 class CollisionRuntime
 {
 #ifdef HORIZON_WITH_KOKKOS
-    std::unique_ptr<Kokkos::ScopeGuard> kokkos_runtime;
+    std::unique_ptr<KokkosRuntime> kokkos_runtime;
 #endif
   public:
     CollisionRuntime(const std::string &backend, int kokkos_threads)
@@ -477,9 +500,7 @@ class CollisionRuntime
 #ifdef HORIZON_WITH_KOKKOS
         if (backend != "scalar")
         {
-            kokkos_runtime = std::make_unique<Kokkos::ScopeGuard>(
-                Kokkos::InitializationSettings().set_num_threads(
-                    kokkos_threads));
+            kokkos_runtime = std::make_unique<KokkosRuntime>(kokkos_threads);
         }
 #else
         if (backend != "scalar")
@@ -715,6 +736,8 @@ struct Benchmark
                << jsonString(
                       std::filesystem::absolute(collision_policy).string())
                << ",\"scenario\":" << jsonString(scenario)
+               << ",\"collision_timing_enabled\":"
+               << (std::getenv("HORIZON_BENCH_INSTRUMENT") ? "true" : "false")
                << ",\"warmup_solves\":" << warmup
 #ifdef HORIZON_PROFILING
                << ",\"profiling_enabled\":true"

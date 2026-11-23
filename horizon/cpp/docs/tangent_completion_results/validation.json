@@ -1,0 +1,13 @@
+{
+  "baseline_commit": "4392920a27290d9c4cadfccf40adb1cdfacd84f5",
+  "ctest_suites_passed": 15,
+  "managed_legacy_tests_passed": 24,
+  "python_kyon_integration_passed": true,
+  "python_ilqr_interop_suite_passed": true,
+  "known_separate_failure": "filter_sqp: restoration_failed, stationarity=0.00011107647118718811",
+  "trace_comparison": {
+    "values": 43272,
+    "max_absolute_difference": 6.99787450209044e-15,
+    "max_scaled_difference": 6.875038386728522e-15
+  }
+}

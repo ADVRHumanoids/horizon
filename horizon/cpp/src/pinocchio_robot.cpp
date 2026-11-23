@@ -152,7 +152,8 @@ PinocchioRobotFunction::Impl::Impl(
     std::shared_ptr<const PinocchioConfiguration> space, RobotQuantity quantity,
     std::string frame, pinocchio::ReferenceFrame reference,
     bool symbolic_gravity, std::shared_ptr<PinocchioModelWorkspace> workspace)
-    : PinocchioRobotImplBase(std::move(model), std::move(space), std::move(workspace)),
+    : PinocchioRobotImplBase(std::move(model), std::move(space),
+                             std::move(workspace)),
       quantity(quantity), frame(std::move(frame)), reference(reference),
       symbolic_gravity(symbolic_gravity)
 {
@@ -207,6 +208,14 @@ void PinocchioRobotFunction::setEvaluationContext(
 {
     _impl->setEvaluationContext(context);
 }
+const NativeDynamicsCounters &PinocchioRobotFunction::dynamicsCounters() const
+{
+    return _impl->counters;
+}
+bool PinocchioRobotFunction::expectsFusedTangentEvaluation() const
+{
+    return _impl->quantity == RobotQuantity::ForwardDynamics;
+}
 void PinocchioRobotFunction::evaluateImpl(ilqr::Input z, ilqr::VectorOutput out)
 {
     _impl->prepare(z);
@@ -219,6 +228,20 @@ void PinocchioRobotFunction::evaluateImpl(ilqr::Input z, ilqr::VectorOutput out)
     {
         _impl->evaluateKinematics(z, out);
     }
+}
+void PinocchioRobotFunction::valueAndTangentJacobian(ilqr::Input z,
+                                                     ilqr::VectorOutput value,
+                                                     ilqr::MatrixOutput jac)
+{
+    if (_impl->quantity != RobotQuantity::ForwardDynamics)
+    {
+        TangentFunction::valueAndTangentJacobian(z, value, jac);
+        return;
+    }
+    _impl->prepare(z);
+    _impl->workspace->invalidate();
+    _impl->jacobianDynamics(z, jac);
+    value = _impl->data().ddq;
 }
 void PinocchioRobotFunction::tangentJacobian(ilqr::Input z,
                                              ilqr::MatrixOutput jac)
@@ -294,8 +317,9 @@ void PinocchioRobotFunction::Impl::evaluateKinematics(ilqr::Input z,
     }
     else
     {
-        out = pinocchio::getFrameAcceleration(model, data(), frame_id, reference)
-                  .toVector();
+        out =
+            pinocchio::getFrameAcceleration(model, data(), frame_id, reference)
+                .toVector();
     }
 }
 void PinocchioRobotFunction::Impl::jacobianKinematics(ilqr::Input z,

@@ -32,6 +32,13 @@ enum class RobotQuantity
     CentroidalMap
 };
 
+/** Algorithm work counts, independent of optional timing instrumentation. */
+struct NativeDynamicsCounters
+{
+    std::size_t aba_values = 0, aba_derivatives = 0,
+                contact_kkt_factorizations = 0;
+};
+
 class PinocchioRobotFunction final : public ilqr::TangentFunction
 {
   public:
@@ -43,13 +50,17 @@ class PinocchioRobotFunction final : public ilqr::TangentFunction
         bool symbolic_gravity = false,
         std::shared_ptr<PinocchioModelWorkspace> workspace = {});
     ~PinocchioRobotFunction() override;
+    const NativeDynamicsCounters &dynamicsCounters() const;
     std::unique_ptr<ilqr::Function> clone() const override;
-      void setEvaluationContext(
+    void setEvaluationContext(
         const std::shared_ptr<ilqr::EvaluationContext> &context) override;
 
   private:
+    bool expectsFusedTangentEvaluation() const override;
     void evaluateImpl(ilqr::Input z, ilqr::VectorOutput out) override;
     void tangentJacobian(ilqr::Input z, ilqr::MatrixOutput jac) override;
+    void valueAndTangentJacobian(ilqr::Input z, ilqr::VectorOutput value,
+                                 ilqr::MatrixOutput jac) override;
     struct Impl;
     std::unique_ptr<Impl> _impl;
 };
@@ -84,13 +95,17 @@ class PinocchioContactDynamics final : public ilqr::TangentFunction
         bool inverse = false,
         std::shared_ptr<PinocchioModelWorkspace> workspace = {});
     ~PinocchioContactDynamics() override;
+    const NativeDynamicsCounters &dynamicsCounters() const;
     std::unique_ptr<ilqr::Function> clone() const override;
-      void setEvaluationContext(
+    void setEvaluationContext(
         const std::shared_ptr<ilqr::EvaluationContext> &context) override;
 
   private:
     void evaluateImpl(ilqr::Input z, ilqr::VectorOutput out) override;
     void tangentJacobian(ilqr::Input z, ilqr::MatrixOutput jac) override;
+    void valueAndTangentJacobian(ilqr::Input z, ilqr::VectorOutput value,
+                                 ilqr::MatrixOutput jac) override;
+    void linearizeFromNominal(ilqr::Input z, ilqr::MatrixOutput jac);
     struct Impl;
     std::unique_ptr<Impl> _impl;
 };

@@ -31,7 +31,17 @@ class PinocchioConfiguration final : public ilqr::StateSpace
     void differenceJacobians(ilqr::Input a, ilqr::Input b, ilqr::MatrixOutput A,
                              ilqr::MatrixOutput B) const override;
     void defectBlocks(std::vector<ilqr::DefectBlock> &blocks) const override;
+    bool defectTransport(ilqr::Input stored, ilqr::Input predicted,
+                         ilqr::Input gap,
+                         ilqr::MatrixOutput transport) const override;
+    void applyDefectTransport(ilqr::Input stored, ilqr::Input predicted,
+                              ilqr::Input gap, ilqr::MatrixInput transport,
+                              ilqr::MatrixOutput A,
+                              ilqr::MatrixOutput B) const override;
     std::shared_ptr<const pinocchio::Model> model;
+
+  private:
+    const std::vector<std::pair<int, int>> _rotation_blocks;
 };
 
 class PinocchioStep final : public ilqr::TangentDynamics
@@ -82,7 +92,7 @@ class PinocchioModelWorkspace
     void ensureFramePlacements(ilqr::Input q);
     void ensureJointJacobians(ilqr::Input q);
     void ensureKinematicsDerivatives(ilqr::Input q, ilqr::Input v,
-                     ilqr::Input a);
+                                     ilqr::Input a);
     void invalidate();
 
   private:
@@ -96,8 +106,8 @@ class PinocchioModelWorkspace
     pinocchio::Data _data;
     Eigen::VectorXd _q, _input_q, _candidate_q, _v, _a;
     bool _has_q = false, _positions = false, _velocity = false,
-          _acceleration = false, _frames = false, _jacobians = false,
-          _derivatives = false;
+         _acceleration = false, _frames = false, _jacobians = false,
+         _derivatives = false;
 };
 
 /** Shared native frame evaluator infrastructure, independent of collision

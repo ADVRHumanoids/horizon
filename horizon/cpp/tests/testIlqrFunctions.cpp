@@ -1039,3 +1039,200 @@ TEST(IlqrFunctions, SparseCasadiDirectionalOutputsAndStructuralZeros)
     f.valueAndJacobianProduct(z, seed, value, product);
     EXPECT_DOUBLE_EQ(product.norm(), 0);
 }
+
+namespace
+{
+class BothProductsLeaf final : public TangentFunction
+{
+  public:
+    BothProductsLeaf(std::shared_ptr<const StateSpace> space,
+                     std::shared_ptr<std::atomic<int>> products)
+        : TangentFunction(space, 1), _space(std::move(space)),
+          _products(std::move(products))
+    {
+    }
+    std::unique_ptr<Function> clone() const override
+    {
+        return std::make_unique<BothProductsLeaf>(_space, _products);
+    }
+    bool hasJacobianProduct() const override
+    {
+        return true;
+    }
+    bool hasTangentJacobianProduct() const override
+    {
+        return true;
+    }
+    bool hasHessian() const override
+    {
+        return true;
+    }
+    void valueAndTangentJacobianProduct(Input x, MatrixInput directions,
+                                        VectorOutput value,
+                                        MatrixOutput product) override
+    {
+        ++*_products;
+        evaluateImpl(x, value);
+        Matrix jac(1, 3);
+        tangentJacobian(x, jac);
+        product.noalias() = jac * directions;
+    }
+
+  private:
+    void evaluateImpl(Input x, VectorOutput value) override
+    {
+        value[0] = x[0] * x[0] + 2 * x[1] + x[2] * x[2];
+    }
+    void tangentJacobian(Input x, MatrixOutput jac) override
+    {
+        jac << 2 * x[0] * x[0], 2 * x[1], 2 * x[2];
+    }
+    void tangentWeightedHessian(Input x, Input weights,
+                                MatrixOutput hessian) override
+    {
+        hessian.setZero();
+        hessian.diagonal() << 4 * x[0] * x[0], 2 * x[1], 2;
+        hessian *= weights[0];
+    }
+    std::shared_ptr<const StateSpace> _space;
+    std::shared_ptr<std::atomic<int>> _products;
+};
+} // namespace
+TEST(IlqrFunctions, TangentProductsAndExactGraphNeedNoCompatibilityGeometry)
+{
+    auto products = std::make_shared<std::atomic<int>>(0);
+    auto state = std::make_shared<CallbackStateSpace>(
+        Vector::Ones(2), 2,
+        [](Input x, Input d, VectorOutput y)
+        {
+            y = x.array() * d.array().exp();
+        },
+        [](Input x, Input y, VectorOutput d)
+        {
+            d = (y.array() / x.array()).log();
+        });
+    auto inputSpace = std::make_shared<ProductSpace>(
+        std::vector<std::shared_ptr<const StateSpace>>{
+            state, std::make_shared<EuclideanSpace>(1)});
+    SymbolicFunctionManager manager;
+    auto leaf = manager.addNative(
+        "both_products",
+        std::make_shared<BothProductsLeaf>(inputSpace, products));
+    auto x = casadi::MX::sym("x", 2), u = casadi::MX::sym("u");
+    manager.addCost("direct", {x, u}, sin(leaf(casadi::MX::vertcat({x, u}))));
+    auto function = manager.at("direct").function->clone();
+    auto context = std::make_shared<EvaluationContext>();
+    function->setEvaluationContext(context);
+    auto *linear = dynamic_cast<StageTangentLinearization *>(function.get());
+    auto *quadratic = dynamic_cast<StageTangentQuadratic *>(function.get());
+    ASSERT_NE(linear, nullptr);
+    ASSERT_NE(quadratic, nullptr);
+    linear->prepareStage(*state, 1);
+    Vector z(3);
+    z << 1.2, .8, -.4;
+    Vector value(1), gradient(3);
+    Matrix jac(1, 3), hessian(3, 3);
+    StageGeometry geometry(*state, z.head(2), context->geometry.get());
+    linear->valueAndStageLinearizationLazy(z, *state, 1, geometry, value, jac);
+    EXPECT_EQ(products->load(), 1);
+    quadratic->valueAndStageQuadraticLazy(z, *state, 1, geometry, value,
+                                          gradient, hessian);
+    EXPECT_LT((gradient - jac.transpose()).norm(), 1e-13);
+    EXPECT_EQ(context->geometry->retractionComputations(), 0u);
+    EXPECT_EQ(context->geometry->projectionComputations(), 0u);
+    const double f = z[0] * z[0] + 2 * z[1] + z[2] * z[2];
+    Vector df(3);
+    df << 2 * z[0] * z[0], 2 * z[1], 2 * z[2];
+    Matrix ddf = Matrix::Zero(3, 3);
+    ddf.diagonal() << 4 * z[0] * z[0], 2 * z[1], 2;
+    EXPECT_LT(
+        (hessian - (std::cos(f) * ddf - std::sin(f) * df * df.transpose()))
+            .norm(),
+        2e-13);
+    auto shared =
+        context->share(manager.at("direct")
+                           .function); // graph isolation still preserves values
+    Vector other(1);
+    shared->evaluate(z, other);
+    EXPECT_LT((value - other).norm(), 1e-14);
+    // Replacing a context invalidates raw pointers in the compiled plan.
+    // The public ambient API must also work before a new stage plan is built.
+    auto replacement = std::make_shared<EvaluationContext>();
+    function->setEvaluationContext(replacement);
+    Matrix ambientJac(1, 3);
+    function->valueAndJacobian(z, value, ambientJac);
+    Vector storageDf(3);
+    storageDf << 2 * z[0], 2, 2 * z[2];
+    EXPECT_LT((ambientJac - std::cos(f) * storageDf.transpose()).norm(), 1e-8);
+    StageGeometry replacementGeometry(*state, z.head(2),
+                                      replacement->geometry.get());
+    linear->valueAndStageLinearizationLazy(z, *state, 1, replacementGeometry,
+                                           value, jac);
+    EXPECT_LT((jac - std::cos(f) * df.transpose()).norm(), 1e-13);
+    EXPECT_EQ(replacement->geometry->retractionComputations(), 0u);
+    BothProductsLeaf native(inputSpace, products);
+    Matrix seeds = Matrix::Random(3, 7), product(1, 7);
+    native.valueAndTangentJacobianProduct(z, seeds, value, product);
+    EXPECT_LT((product - df.transpose() * seeds).norm(), 1e-13);
+}
+
+namespace
+{
+class PositiveAdapterSpace final : public StateSpace
+{
+  public:
+    int stateSize() const override
+    {
+        return 1;
+    }
+    int tangentSize() const override
+    {
+        return 1;
+    }
+    void neutral(VectorOutput x) const override
+    {
+        x[0] = 1;
+    }
+    void integrate(Input x, Input d, VectorOutput y) const override
+    {
+        y[0] = x[0] * std::exp(d[0]);
+    }
+    void difference(Input x, Input y, VectorOutput d) const override
+    {
+        d[0] = std::log(y[0] / x[0]);
+    }
+};
+} // namespace
+TEST(IlqrFunctions,
+     SymbolicAdaptersPreserveUnsupportedFallbackAndRetractionCurvature)
+{
+    PositiveAdapterSpace space;
+    auto x = casadi::MX::sym("x"), u = casadi::MX::sym("u");
+    casadi::Function cost("positive_cost", {x, u}, {x * x + u * u}, {"x", "u"},
+                          {"l"});
+    EXPECT_TRUE(
+        compileLocalDerivatives(cost, space, LocalDerivativeKind::ExactScalar)
+            .is_null());
+    registerStateSpaceSymbolicAdapter(
+        typeid(PositiveAdapterSpace),
+        {[](const StateSpace &, const casadi::MX &x, const casadi::MX &d,
+            casadi::MX &out)
+         {
+             out = x * exp(d);
+             return true;
+         },
+         [](const StateSpace &, const casadi::MX &x, const casadi::MX &y,
+            casadi::MX &out)
+         {
+             out = log(y / x);
+             return true;
+         }});
+    auto compiled =
+        compileLocalDerivatives(cost, space, LocalDerivativeKind::ExactScalar);
+    ASSERT_FALSE(compiled.is_null());
+    auto result =
+        compiled(std::vector<casadi::DM>{casadi::DM(1.2), casadi::DM(.3)});
+    EXPECT_NEAR(double(result.at(0)), 1.2 * 1.2 + .09, 1e-14);
+    EXPECT_NEAR(double(result.at(1)(0, 0)), 2 * 1.2 * 1.2, 1e-14);
+    EXPECT_NEAR(double(result.at(2)(0, 0)), 4 * 1.2 * 1.2, 1e-14);
+}

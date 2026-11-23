@@ -1,0 +1,189 @@
+undefined parameter name 'dt' 
+Executing action: jump_forward
+****************Base displacement: [ 2.00000000e+00 -1.72787897e-18  0.00000000e+00]
+
+timings (inner):
+backward_pass                                            125.975523 us
+call_accumulate_dfl_cost_final_grad_hess                 0.61005 us
+call_accumulate_dfl_cost_grad_hess                       0.27549 us
+call_accumulate_final_joint_pose_gn_hess                 1.3650000000000002 us
+call_accumulate_lf_foot_normal_force_gn_hess             0.8045500000000001 us
+call_accumulate_lh_foot_normal_force_gn_hess             0.723077 us
+call_accumulate_min_acceleration_gn_hess                 0.9667299999999999 us
+call_accumulate_min_force_lf_foot_gn_hess                0.8665799999999999 us
+call_accumulate_min_force_lh_foot_gn_hess                0.75857 us
+call_accumulate_min_force_rf_foot_gn_hess                0.7511469999999999 us
+call_accumulate_min_force_rh_foot_gn_hess                0.777134 us
+call_accumulate_min_velocity_gn_hess                     0.9398030000000002 us
+call_accumulate_rf_foot_normal_force_gn_hess             0.768983 us
+call_accumulate_rh_foot_normal_force_gn_hess             0.676234 us
+call_dfl_cost_final_grad                                 0.88095 us
+call_dfl_cost_final                                      0.49997058823529406 us
+call_dfl_cost_grad                                       0.483985 us
+call_dfl_cost                                            0.24692470588235294 us
+call_final_base_pose_arg_2_linearization                 3.6627500000000004 us
+call_final_base_pose_arg_2_value                         1.3863823529411765 us
+call_final_base_pose_outer_linearization                 2.34715 us
+call_final_base_pose_outer_value                         0.8598529411764706 us
+call_final_joint_pose_cost                               2.392470588235294 us
+call_final_joint_pose_grad                               5.107200000000001 us
+call_floating_base_dynamics_outer_linearization          1.1189859999999998 us
+call_floating_base_dynamics_outer_value                  0.3262164705882353 us
+call_horizon_discrete_dynamics_arg_0_linearization       2.618166 us
+call_horizon_discrete_dynamics_arg_0_value               0.5746523529411764 us
+call_horizon_discrete_dynamics_outer_linearization       2.4617359999999997 us
+call_horizon_discrete_dynamics_outer_value               0.5543776470588235 us
+call_lf_foot_contact_velocity_outer_linearization        0.92791 us
+call_lf_foot_contact_velocity_outer_value                0.29851470588235296 us
+call_lf_foot_normal_force_cost                           0.5690670588235294 us
+call_lf_foot_normal_force_grad                           1.460474 us
+call_lh_foot_contact_velocity_outer_linearization        0.8406 us
+call_lh_foot_contact_velocity_outer_value                0.2843669117647059 us
+call_lh_foot_normal_force_cost                           0.528404705882353 us
+call_lh_foot_normal_force_grad                           1.169832 us
+call_min_acceleration_cost                               0.4940682352941176 us
+call_min_acceleration_grad                               1.536678 us
+call_min_force_lf_foot_cost                              0.44244941176470587 us
+call_min_force_lf_foot_grad                              1.2786889999999997 us
+call_min_force_lh_foot_cost                              0.4549211764705882 us
+call_min_force_lh_foot_grad                              1.227809 us
+call_min_force_rf_foot_cost                              0.44539117647058823 us
+call_min_force_rf_foot_grad                              1.2041480000000002 us
+call_min_force_rh_foot_cost                              0.43555176470588236 us
+call_min_force_rh_foot_grad                              1.155975 us
+call_min_velocity_cost                                   0.43837588235294117 us
+call_min_velocity_grad                                   1.283731 us
+call_rf_foot_contact_velocity_outer_linearization        0.7788825 us
+call_rf_foot_contact_velocity_outer_value                0.26758750000000003 us
+call_rf_foot_normal_force_cost                           0.5180658823529412 us
+call_rf_foot_normal_force_grad                           1.2757200000000002 us
+call_rh_foot_contact_velocity_outer_linearization        0.78052875 us
+call_rh_foot_contact_velocity_outer_value                0.2682375 us
+call_rh_foot_normal_force_cost                           0.5058035294117648 us
+call_rh_foot_normal_force_grad                           1.105682 us
+call_zero_final_velocity                                 0.4650925925925926 us
+call_zero_final_velocity_jac                             1.5183500000000003 us
+compute_defect                                           3.910984705882353 us
+constraint_decomp                                        12.476426 us
+constraint_prepare                                       11.819821 us
+constraint_upd_to_go                                     6.898465 us
+csc_to_matrix_accu_dfl_cost_final_grad_hess              0.8920999999999999 us
+csc_to_matrix_accu_dfl_cost_grad_hess                    0.526641 us
+csc_to_matrix_accu_final_joint_pose_gn_hess              0.34900000000000003 us
+csc_to_matrix_accu_lf_foot_normal_force_gn_hess          0.291528 us
+csc_to_matrix_accu_lh_foot_normal_force_gn_hess          0.322564 us
+csc_to_matrix_accu_min_acceleration_gn_hess              0.38349099999999997 us
+csc_to_matrix_accu_min_force_lf_foot_gn_hess             0.29455899999999996 us
+csc_to_matrix_accu_min_force_lh_foot_gn_hess             0.28662 us
+csc_to_matrix_accu_min_force_rf_foot_gn_hess             0.256731 us
+csc_to_matrix_accu_min_force_rh_foot_gn_hess             0.23190799999999998 us
+csc_to_matrix_accu_min_velocity_gn_hess                  0.403269 us
+csc_to_matrix_accu_rf_foot_normal_force_gn_hess          0.26587900000000003 us
+csc_to_matrix_accu_rh_foot_normal_force_gn_hess          0.265285 us
+csc_to_matrix_dfl_cost_final_grad                        0.3172 us
+csc_to_matrix_dfl_cost_final                             0.1383235294117647 us
+csc_to_matrix_dfl_cost_grad                              0.342293 us
+csc_to_matrix_dfl_cost                                   0.14189000000000002 us
+csc_to_matrix_final_base_pose_arg_2_value                0.18794117647058822 us
+csc_to_matrix_final_base_pose_outer_value                0.16982352941176468 us
+csc_to_matrix_final_joint_pose_cost                      0.14114705882352946 us
+csc_to_matrix_final_joint_pose_grad                      1.2508 us
+csc_to_matrix_floating_base_dynamics_outer_value         0.13785176470588237 us
+csc_to_matrix_horizon_discrete_dynamics_arg_0_value      0.17086117647058827 us
+csc_to_matrix_horizon_discrete_dynamics_outer_value      0.13636470588235294 us
+csc_to_matrix_lf_foot_contact_velocity_outer_value       0.0879419117647059 us
+csc_to_matrix_lf_foot_normal_force_cost                  0.13816 us
+csc_to_matrix_lf_foot_normal_force_grad                  0.594006 us
+csc_to_matrix_lh_foot_contact_velocity_outer_value       0.06141102941176471 us
+csc_to_matrix_lh_foot_normal_force_cost                  0.12518705882352943 us
+csc_to_matrix_lh_foot_normal_force_grad                  0.5493230000000001 us
+csc_to_matrix_min_acceleration_cost                      0.13904470588235293 us
+csc_to_matrix_min_acceleration_grad                      0.61542 us
+csc_to_matrix_min_force_lf_foot_cost                     0.11754823529411765 us
+csc_to_matrix_min_force_lf_foot_grad                     0.471005 us
+csc_to_matrix_min_force_lh_foot_cost                     0.09011705882352943 us
+csc_to_matrix_min_force_lh_foot_grad                     0.4932040000000001 us
+csc_to_matrix_min_force_rf_foot_cost                     0.11856470588235295 us
+csc_to_matrix_min_force_rf_foot_grad                     0.470005 us
+csc_to_matrix_min_force_rh_foot_cost                     0.11431705882352941 us
+csc_to_matrix_min_force_rh_foot_grad                     0.478823 us
+csc_to_matrix_min_velocity_cost                          0.1362664705882353 us
+csc_to_matrix_min_velocity_grad                          0.522575 us
+csc_to_matrix_rf_foot_contact_velocity_outer_value       0.06614191176470588 us
+csc_to_matrix_rf_foot_normal_force_cost                  0.08762 us
+csc_to_matrix_rf_foot_normal_force_grad                  0.490349 us
+csc_to_matrix_rh_foot_contact_velocity_outer_value       0.06806323529411765 us
+csc_to_matrix_rh_foot_normal_force_cost                  0.09845941176470588 us
+csc_to_matrix_rh_foot_normal_force_grad                  0.399818 us
+csc_to_matrix_zero_final_velocity                        0.12107407407407406 us
+csc_to_matrix_zero_final_velocity_jac                    1.6578000000000004 us
+evaluate_constraint                                      14.496495386389851 us
+evaluate_cost                                            12.340351787773935 us
+form_kkt                                                 2.8743090000000002 us
+form_value_fn                                            27.434238 us
+handle_constraints                                       43.354354 us
+integrate_dynamics                                       3.595435882352941 us
+linearize_constraint                                     81.67171862745097 us
+linearize_dynamics                                       97.421334 us
+linearize_final_base_pose                                55.985699999999994 us
+linearize_floating_base_dynamics                         35.027733 us
+linearize_lf_foot_contact_velocity                       17.08203375 us
+linearize_lh_foot_contact_velocity                       13.0359125 us
+linearize_rf_foot_contact_velocity                       12.6171875 us
+linearize_rh_foot_contact_velocity                       12.329741250000001 us
+linearize_zero_final_velocity                            6.7692000000000005 us
+quadratize_dfl_cost_final                                5.5985000000000005 us
+quadratize_dfl_cost                                      3.027871 us
+quadratize_final_joint_pose_cost                         10.3272 us
+quadratize                                               72.35440882352941 us
+quadratize_lf_foot_normal_force_cost                     4.401855 us
+quadratize_lh_foot_normal_force_cost                     3.897564 us
+quadratize_min_acceleration_cost                         4.587238 us
+quadratize_min_force_lf_foot_cost                        4.008259 us
+quadratize_min_force_lh_foot_cost                        3.8145739999999995 us
+quadratize_min_force_rf_foot_cost                        3.743512000000001 us
+quadratize_min_force_rh_foot_cost                        3.7256039999999997 us
+quadratize_min_velocity_cost                             4.246292 us
+quadratize_rf_foot_normal_force_cost                     3.929125 us
+quadratize_rh_foot_normal_force_cost                     3.651762 us
+solve_kkt                                                32.676237 us
+upd_value_fn                                             10.926053 us
+
+timings (iter):
+backward_pass                 6.499675950000002 ms
+backward_pass_newton_step     0.18508670000000002 ms
+compute_bound_penalty         0.007262558823529412 ms
+compute_constr                0.7712132941176469 ms
+compute_cost                  0.6731811176470589 ms
+compute_cost_slope            0.00742295 ms
+compute_defect                0.20110676470588237 ms
+compute_merit_weights         0.0006575999999999997 ms
+forward_pass                  1.7397018571428573 ms
+line_search                   2.82974435 ms
+linearize_quadratize          13.412821950000001 ms
+prepare_evaluation_batches    0.010365833333333335 ms
+should_stop                   9.402857142857144e-05 ms
+solve                         22.746559 ms
+00 al=0.0e+00  reg=0.0e+00  rho=0.0e+00  m=2.800e+07  f=1.815e+03  df=3.414e+01  mu_f=5.1e+05  mu_c=5.1e+05  mu_b=0.0e+00  du=1.254e+03  con=5.530e+01  bound=0.000e+00  gap=0.000e+00 
+00 al=1.0e+00  reg=1.0e+01  rho=0.0e+00  m=2.180e+07  f=3.933e+04  df=3.414e+01  mu_f=5.1e+05  mu_c=5.1e+05  mu_b=0.0e+00  du=1.254e+03  con=4.298e+01  bound=0.000e+00  gap=9.997e-03 
+01 al=1.0e+00  reg=1.0e+00  rho=0.0e+00  m=3.618e+06  f=3.084e+04  df=-1.830e+04  mu_f=2.8e+05  mu_c=2.6e+05  mu_b=0.0e+00  du=5.844e+02  con=1.389e+01  bound=0.000e+00  gap=2.990e-03 
+02 al=1.0e+00  reg=1.0e-01  rho=0.0e+00  m=1.920e+06  f=3.082e+04  df=-6.352e+02  mu_f=2.5e+05  mu_c=2.1e+05  mu_b=0.0e+00  du=3.138e+02  con=9.157e+00  bound=0.000e+00  gap=3.278e-03 
+03 al=5.0e-01  reg=1.0e-02  rho=0.0e+00  m=1.476e+06  f=3.076e+04  df=-1.930e+02  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=1.971e+02  con=6.652e+00  bound=0.000e+00  gap=2.408e-03 
+04 al=1.0e+00  reg=1.0e-03  rho=0.0e+00  m=3.508e+05  f=3.089e+04  df=9.460e+01  mu_f=2.5e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=7.796e+01  con=1.459e+00  bound=0.000e+00  gap=3.421e-04 
+05 al=5.0e-01  reg=1.0e-04  rho=0.0e+00  m=3.308e+05  f=3.084e+04  df=-1.424e+02  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=1.546e+02  con=1.381e+00  bound=0.000e+00  gap=3.734e-04 
+06 al=1.0e+00  reg=1.0e-05  rho=0.0e+00  m=2.391e+05  f=3.088e+04  df=1.298e+01  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=8.912e+01  con=9.376e-01  bound=0.000e+00  gap=2.251e-04 
+[ilqr] line search failed, increasing regularization..
+[ilqr] line search failed, increasing regularization..
+09 al=5.0e-01  reg=1.0e+00  rho=0.0e+00  m=2.218e+05  f=3.084e+04  df=-1.245e+02  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=1.317e+02  con=8.718e-01  bound=0.000e+00  gap=2.164e-04 
+10 al=1.0e+00  reg=1.0e-01  rho=0.0e+00  m=3.702e+04  f=3.090e+04  df=6.403e+01  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=2.752e+01  con=2.744e-02  bound=0.000e+00  gap=2.146e-06 
+11 al=1.0e+00  reg=1.0e-02  rho=0.0e+00  m=3.567e+04  f=3.090e+04  df=-2.464e+00  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=2.164e+01  con=2.133e-02  bound=0.000e+00  gap=2.382e-06 
+[ilqr] line search failed, increasing regularization..
+13 al=5.0e-01  reg=1.0e+00  rho=0.0e+00  m=3.434e+04  f=3.090e+04  df=-5.866e+00  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=2.961e+01  con=1.539e-02  bound=0.000e+00  gap=2.088e-06 
+14 al=1.0e+00  reg=1.0e-01  rho=0.0e+00  m=3.248e+04  f=3.090e+04  df=2.885e+00  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=5.607e+00  con=7.038e-03  bound=0.000e+00  gap=2.123e-06 
+[ilqr] line search failed, increasing regularization..
+16 al=1.0e+00  reg=1.0e+01  rho=0.0e+00  m=3.110e+04  f=3.090e+04  df=5.055e-02  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=2.439e+00  con=8.709e-04  bound=0.000e+00  gap=1.876e-07 
+[ilqr] line search failed, increasing regularization..
+18 al=1.0e+00  reg=1.0e+03  rho=0.0e+00  m=3.090e+04  f=3.090e+04  df=4.106e-02  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=4.415e-02  con=7.282e-08  bound=0.000e+00  gap=8.541e-12 
+exiting due to small merit derivative 
+19 al=1.0e+00  reg=1.0e+03  rho=0.0e+00  m=3.090e+04  f=3.090e+04  df=-3.475e-03  mu_f=2.4e+05  mu_c=2.2e+05  mu_b=0.0e+00  du=1.099e-01  con=7.282e-08  bound=0.000e+00  gap=8.541e-12 
+exiting due to small merit derivative 

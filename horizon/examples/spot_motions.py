@@ -25,9 +25,9 @@ def main(args):
 
     if codegen:
         if args.solver == 'ilqr':
-            input("code for ilqr will be generated in: '/tmp/spot_motions'. Press a key to resume. \n")
+            print("code for ilqr will be generated in: '/tmp/spot_motions'. Press a key to resume. \n")
         else:
-            input("codegen available only for 'ilqr' solver. Will be ignored. Press a key to resume. \n")
+            print("codegen available only for 'ilqr' solver. Will be ignored. Press a key to resume. \n")
 
     resampling = False
     load_initial_guess = False

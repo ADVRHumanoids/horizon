@@ -121,6 +121,9 @@ class HorizonPythonInterop(unittest.TestCase):
         solver.setStateBounds(lb, ub)
         del call, square, functions
         self.assertTrue(solver.solve(80))
+        # Intentional Euclidean/native ambient operations are quiet. The
+        # programmatic summary remains available in non-profiling builds.
+        self.assertEqual(solver.getCompatibilitySummary(), [])
         states = solver.getStateTrajectory()
         np.testing.assert_allclose(np.diff(states), solver.getInputTrajectory()+.05, atol=1e-7)
 
@@ -239,6 +242,14 @@ class HorizonPythonInterop(unittest.TestCase):
                  patch.object(pyilqr.Function, "jacobian", side_effect=AssertionError("Python Jacobian callback")):
                 self.assertTrue(solver.solve())
             elapsed = time.perf_counter()-started
+            if backend == "ilqr":
+                counters = solver.ilqr.getCompatibilitySummary()
+                self.assertIsInstance(counters, list)
+                for counter in counters:
+                    self.assertEqual(set(counter), {"identity", "kind", "count", "reason"})
+                    self.assertIsInstance(counter["kind"], int)
+                    self.assertGreater(counter["count"], 0)
+                    self.assertTrue(counter["reason"])
             q = solver.getSolutionDict()["q"]; v = solver.getSolutionDict()["v"]
             points = np.array([positions.evaluate(state).reshape(3, 5).T for state in q.T])
             target = solver.prb.getParameters("tool_target").getValues()[:, -1]

@@ -211,3 +211,138 @@ TEST(StateSpace, StructuredDefectMatchesDenseAndGlobalSingularityThreshold)
         }
     }
 }
+
+namespace
+{
+class CountedGeometry final : public StateSpace
+{
+  public:
+    mutable int calls = 0;
+    mutable bool fail = false;
+    int stateSize() const override
+    {
+        return 4;
+    }
+    int tangentSize() const override
+    {
+        return 3;
+    }
+    void neutral(VectorOutput x) const override
+    {
+        quaternion.neutral(x);
+    }
+    void integrate(Input x, Input d, VectorOutput out) const override
+    {
+        quaternion.integrate(x, d, out);
+    }
+    void difference(Input x, Input y, VectorOutput out) const override
+    {
+        quaternion.difference(x, y, out);
+    }
+    void retractionJacobian(Input x, MatrixOutput out) const override
+    {
+        ++calls;
+        if (fail)
+        {
+            throw EvaluationError("injected geometry failure");
+        }
+        quaternion.retractionJacobian(x, out);
+    }
+
+  private:
+    QuaternionSpace quaternion;
+};
+} // namespace
+TEST(StateSpace, WorkspaceExactInputsRolesGenerationsAndFailures)
+{
+    CountedGeometry space;
+    StateSpaceWorkspace workspace;
+    Vector x(4);
+    space.neutral(x);
+    StageGeometry lazy(space, x, &workspace);
+    EXPECT_EQ(lazy.tangentSize(), 3);
+    EXPECT_EQ(space.calls, 0);
+    Matrix original = lazy.retraction();
+    EXPECT_EQ(space.calls, 1);
+    EXPECT_EQ((lazy.retraction() - original).norm(), 0);
+    EXPECT_EQ(space.calls, 1);
+    workspace.retraction(space, x, StateSpaceWorkspace::Slot::Predicted);
+    workspace.retraction(space, x, StateSpaceWorkspace::Slot::StoredNext);
+    workspace.retraction(space, x, StateSpaceWorkspace::Slot::Trial);
+    EXPECT_EQ(space.calls, 4);
+    workspace.retraction(space, x);
+    EXPECT_EQ(space.calls, 4); // distinct roles do not evict current
+    x = -x;
+    workspace.retraction(space, x);
+    EXPECT_EQ(space.calls, 5); // exact storage, including quaternion sign
+    workspace.invalidate();
+    space.fail = true;
+    EXPECT_THROW(workspace.retraction(space, x), EvaluationError);
+    EXPECT_THROW(workspace.retraction(space, x), EvaluationError);
+    space.fail = false;
+    EXPECT_TRUE(workspace.retraction(space, x).allFinite());
+    EXPECT_EQ(space.calls, 8);
+    EvaluationContext other;
+    other.geometry->retraction(space, x);
+    EXPECT_EQ(space.calls, 9);
+    other.invalidate();
+    other.geometry->retraction(space, x);
+    EXPECT_EQ(space.calls, 10);
+    EXPECT_EQ(workspace.retractionComputations(), 8u);
+}
+
+TEST(StateSpace, CompatibilityCountersRegisterAndNestWithoutChangingValues)
+{
+    CompatibilityDiagnostics diagnostics, nested;
+    CountedGeometry space;
+    diagnostics.registerIdentity(&space);
+    nested.registerIdentity(&space);
+    Vector x(4);
+    space.neutral(x);
+    Matrix projection(3, 4);
+    {
+        CompatibilityDiagnostics::Scope scope(&diagnostics);
+        space.tangentProjection(x, projection);
+        {
+            CompatibilityDiagnostics::Scope inner(&nested);
+            space.tangentProjection(x, projection);
+        }
+        space.tangentProjection(x, projection);
+    }
+    auto summary = diagnostics.summary();
+    ASSERT_EQ(summary.size(), 1u);
+    EXPECT_EQ(summary[0].kind, CompatibilityKind::NumericalProjection);
+    EXPECT_EQ(summary[0].count, 2u);
+    EXPECT_EQ(nested.summary().at(0).count, 1u);
+    EXPECT_TRUE(projection.allFinite());
+}
+
+namespace
+{
+class UnfusedDynamics final : public TangentFunction
+{
+  public:
+    UnfusedDynamics() : TangentFunction(std::make_shared<EuclideanSpace>(1), 1) {}
+    std::unique_ptr<Function> clone() const override { return std::make_unique<UnfusedDynamics>(); }
+  private:
+    bool expectsFusedTangentEvaluation() const override { return true; }
+    void evaluateImpl(Input x, VectorOutput y) override { y[0] = x[0] * x[0]; }
+    void tangentJacobian(Input x, MatrixOutput jac) override { jac(0, 0) = 2 * x[0]; }
+};
+}
+TEST(StateSpace, DefaultTangentProductAndUnfusedDiagnostic)
+{
+    UnfusedDynamics function;
+    CompatibilityDiagnostics diagnostics;
+    function.registerDiagnostics(diagnostics);
+    Vector x = Vector::Constant(1, .3), value(1);
+    Matrix directions = Matrix::Random(1, 7), product(1, 7);
+    {
+        CompatibilityDiagnostics::Scope scope(&diagnostics);
+        function.valueAndTangentJacobianProduct(x, directions, value, product);
+    }
+    EXPECT_LT((product - .6 * directions).norm(), 1e-15);
+    ASSERT_EQ(diagnostics.summary().size(), 1u);
+    EXPECT_EQ(diagnostics.summary()[0].kind, CompatibilityKind::UnfusedDynamics);
+    EXPECT_EQ(diagnostics.summary()[0].count, 1u);
+}

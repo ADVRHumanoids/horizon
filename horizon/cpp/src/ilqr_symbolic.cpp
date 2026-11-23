@@ -302,17 +302,36 @@ class GraphFunction final : public Function,
                                     VectorOutput value,
                                     MatrixOutput jac) override
     {
+        if (retraction.rows() != state_space.stateSize() ||
+            retraction.cols() != state_space.tangentSize() ||
+            !retraction.allFinite())
+        {
+            throw std::invalid_argument("graph stage retraction mismatch");
+        }
+        valueAndStageLinearizationLazy(input, state_space, control_size,
+                                       StageGeometry(retraction), value, jac);
+    }
+    void valueAndStageLinearizationLazy(Input input,
+                                        const StateSpace &state_space,
+                                        int control_size,
+                                        const StageGeometry &geometry,
+                                        VectorOutput value,
+                                        MatrixOutput jac) override
+    {
+        prepareStage(state_space, control_size);
         const int ns = state_space.stateSize(), nt = state_space.tangentSize();
         if (control_size < 0 || input.size() != inputSize() ||
             input.size() < ns + control_size || value.size() != outputSize() ||
             jac.rows() != outputSize() || jac.cols() != nt + control_size ||
-            retraction.rows() != ns || retraction.cols() != nt ||
-            !input.allFinite() || !retraction.allFinite())
+            !input.allFinite())
         {
             throw std::invalid_argument("graph stage linearization mismatch");
         }
         _stageDirections.setZero(inputSize(), nt + control_size);
-        _stageDirections.topLeftCorner(ns, nt) = retraction;
+        if (_needsRetraction)
+        {
+            _stageDirections.topLeftCorner(ns, nt) = geometry.retraction();
+        }
         _stageDirections.block(ns, nt, control_size, control_size)
             .setIdentity();
         forwardDirectional(input, _stageDirections, value, jac, &state_space,
@@ -327,20 +346,37 @@ class GraphFunction final : public Function,
                                 VectorOutput value, VectorOutput gradient,
                                 MatrixOutput hessian) override
     {
+        if (retraction.rows() != state.stateSize() ||
+            retraction.cols() != state.tangentSize() || !retraction.allFinite())
+        {
+            throw std::invalid_argument("graph quadratic retraction mismatch");
+        }
+        valueAndStageQuadraticLazy(input, state, control_size,
+                                   StageGeometry(retraction), value, gradient,
+                                   hessian);
+    }
+    void valueAndStageQuadraticLazy(Input input, const StateSpace &state,
+                                    int control_size,
+                                    const StageGeometry &geometry,
+                                    VectorOutput value, VectorOutput gradient,
+                                    MatrixOutput hessian) override
+    {
+        prepareStage(state, control_size);
         const int ns = state.stateSize(), nt = state.tangentSize();
         const int nd = nt + control_size;
         if (!_exact || outputSize() != 1 || input.size() != inputSize() ||
             control_size < 0 || input.size() < ns + control_size ||
-            retraction.rows() != ns || retraction.cols() != nt ||
             value.size() != 1 || gradient.size() != nd ||
-            hessian.rows() != nd || hessian.cols() != nd ||
-            !input.allFinite() || !retraction.allFinite())
+            hessian.rows() != nd || hessian.cols() != nd || !input.allFinite())
         {
             throw std::invalid_argument("graph stage quadratic mismatch");
         }
         _values.head(inputSize()) = input;
         _directional.setZero(_values.size(), nd);
-        _directional.topLeftCorner(ns, nt) = retraction;
+        if (_needsQuadraticRetraction)
+        {
+            _directional.topLeftCorner(ns, nt) = geometry.retraction();
+        }
         _directional.block(ns, nt, control_size, control_size).setIdentity();
         for (size_t i = 0; i < _work.size(); ++i)
         {
@@ -350,19 +386,9 @@ class GraphFunction final : public Function,
             {
                 w.input(j) = _values(op.inputs[j]);
             }
-            auto *local =
-                dynamic_cast<TangentLinearization *>(w.function.get());
+            auto *local = w.local;
             const auto *local_space =
                 local ? local->localInputSpace() : nullptr;
-            w.nativeDirections.clear();
-            int cursor = 0;
-            w.localQuadratic = op.native && local_space &&
-                local->hasTangentHessian() &&
-                !op.function->hasJacobianProduct() &&
-                nativeDirections(*local_space, state, control_size, inputSize(),
-                                 op.inputs, cursor, w.nativeDirections) &&
-                cursor == int(op.inputs.size()) &&
-                w.nativeDirections.size() == size_t(local_space->tangentSize());
             if (w.localQuadratic)
             {
                 w.jac.resize(w.function->outputSize(),
@@ -383,6 +409,11 @@ class GraphFunction final : public Function,
             }
             else
             {
+                if (op.native && local_space)
+                {
+                    CompatibilityDiagnostics::hit(
+                        op.function.get(), CompatibilityKind::AmbientBridge);
+                }
                 w.jac.resize(w.function->outputSize(), w.input.size());
                 w.inputJac.resize(w.input.size(), nd);
                 for (size_t j = 0; j < op.inputs.size(); ++j)
@@ -444,8 +475,11 @@ class GraphFunction final : public Function,
                 }
             }
         }
-        gradient.head(nt).noalias() +=
-            retraction.transpose() * _adjoint.head(ns);
+        if (!_adjoint.head(ns).isZero(0))
+        {
+            gradient.head(nt).noalias() +=
+                geometry.retraction().transpose() * _adjoint.head(ns);
+        }
         gradient.tail(control_size) += _adjoint.segment(ns, control_size);
         if (!_adjoint.head(ns).isZero(0))
         {
@@ -459,11 +493,66 @@ class GraphFunction final : public Function,
             throw EvaluationError("graph stage quadratic is not finite");
         }
     }
+    void registerDiagnostics(CompatibilityDiagnostics &diagnostics,
+                             const void *identity = nullptr) override
+    {
+        Function::registerDiagnostics(diagnostics, identity);
+        for (size_t i = 0; i < _work.size(); ++i)
+        {
+            diagnostics.registerIdentity(_operations[i].function.get());
+            _work[i].function->registerDiagnostics(
+                diagnostics, _operations[i].function.get());
+        }
+    }
+    void prepareStage(const StateSpace &state, int controls) override
+    {
+        if (_planState == &state && _planControls == controls)
+        {
+            return;
+        }
+        _needsRetraction = _needsQuadraticRetraction = false;
+        for (size_t i = 0; i < _work.size(); ++i)
+        {
+            auto &w = _work[i];
+            const auto &op = _operations[i];
+            w.local = dynamic_cast<TangentLinearization *>(w.function.get());
+            const auto *space = w.local ? w.local->localInputSpace() : nullptr;
+            w.nativeDirections.clear();
+            int cursor = 0;
+            w.direct = op.native && space &&
+                nativeDirections(*space, state, controls, inputSize(),
+                                 op.inputs, cursor, w.nativeDirections) &&
+                cursor == int(op.inputs.size()) &&
+                w.nativeDirections.size() == size_t(space->tangentSize());
+            w.dispatch = !w.direct ? Workspace::Dispatch::Ambient
+                : w.local->hasTangentJacobianProduct()
+                ? Workspace::Dispatch::TangentProduct
+                : Workspace::Dispatch::TangentJacobian;
+            w.localQuadratic = w.direct && w.local->hasTangentHessian();
+            for (int input : op.inputs)
+            {
+                if (input < state.stateSize())
+                {
+                    _needsRetraction = _needsRetraction || !w.direct;
+                    _needsQuadraticRetraction =
+                        _needsQuadraticRetraction || !w.localQuadratic;
+                }
+            }
+        }
+        _planState = &state;
+        _planControls = controls;
+    }
     void setEvaluationContext(
         const std::shared_ptr<EvaluationContext> &context) override
     {
+        _planState = nullptr;
         for (size_t i = 0; i < _work.size(); ++i)
         {
+            // The new context can replace and destroy cached native wrappers.
+            // Ambient callers do not rebuild a stage plan before evaluation.
+            _work[i].local = nullptr;
+            _work[i].direct = _work[i].localQuadratic = false;
+            _work[i].dispatch = Workspace::Dispatch::Ambient;
             if (_operations[i].native)
             {
                 if (context)
@@ -482,12 +571,21 @@ class GraphFunction final : public Function,
   private:
     struct Workspace
     {
+        enum class Dispatch
+        {
+            Ambient,
+            TangentJacobian,
+            TangentProduct
+        };
+        Dispatch dispatch = Dispatch::Ambient;
         std::shared_ptr<Function> function;
         int offset;
         Vector input;
         Matrix jac, hess, inputJac, cross, product;
         std::vector<int> nativeDirections;
-        bool localQuadratic = false;
+        bool localQuadratic = false, direct = false;
+        TangentLinearization *local = nullptr;
+        Matrix tangentSeeds;
     };
     void forward(Input x, bool derivatives)
     {
@@ -570,20 +668,29 @@ class GraphFunction final : public Function,
             {
                 w.input(j) = _values(op.inputs[j]);
             }
-            auto *local =
-                dynamic_cast<TangentLinearization *>(w.function.get());
+            auto *local = w.local;
             const auto *local_space =
                 local ? local->localInputSpace() : nullptr;
-            _nativeDirections.clear();
-            int cursor = 0;
-            if (state && op.native && local_space &&
-                !op.function->hasJacobianProduct() &&
-                nativeDirections(*local_space, *state, control_size,
-                                 inputSize(), op.inputs, cursor,
-                                 _nativeDirections) &&
-                cursor == int(op.inputs.size()) &&
-                _nativeDirections.size() == size_t(local_space->tangentSize()))
+            if (state && w.dispatch != Workspace::Dispatch::Ambient)
             {
+                if (w.dispatch == Workspace::Dispatch::TangentProduct)
+                {
+                    w.tangentSeeds.setZero(local_space->tangentSize(),
+                                           directions.cols());
+                    for (int j = 0; j < local_space->tangentSize(); ++j)
+                    {
+                        if (w.nativeDirections[j] >= 0)
+                        {
+                            w.tangentSeeds(j, w.nativeDirections[j]) = 1;
+                        }
+                    }
+                    local->valueAndTangentJacobianProduct(
+                        w.input, w.tangentSeeds,
+                        _values.segment(w.offset, w.function->outputSize()),
+                        _directional.middleRows(w.offset,
+                                                w.function->outputSize()));
+                    continue;
+                }
                 _localJac.resize(w.function->outputSize(),
                                  local_space->tangentSize());
                 local->valueAndTangentLinearization(
@@ -595,14 +702,19 @@ class GraphFunction final : public Function,
                 result.setZero();
                 for (int j = 0; j < local_space->tangentSize(); ++j)
                 {
-                    if (_nativeDirections[j] >= 0)
+                    if (w.nativeDirections[j] >= 0)
                     {
-                        result.col(_nativeDirections[j]) += _localJac.col(j);
+                        result.col(w.nativeDirections[j]) += _localJac.col(j);
                     }
                 }
             }
             else
             {
+                if (op.native && local_space)
+                {
+                    CompatibilityDiagnostics::hit(
+                        op.function.get(), CompatibilityKind::AmbientBridge);
+                }
                 w.inputJac.resize(w.input.size(), directions.cols());
                 for (size_t j = 0; j < op.inputs.size(); ++j)
                 {
@@ -661,7 +773,9 @@ class GraphFunction final : public Function,
     Vector _values, _adjoint;
     Matrix _derivative, _H, _directional, _identity, _stageDirections,
         _localJac, _stageCurvature;
-    std::vector<int> _nativeDirections;
+    const StateSpace *_planState = nullptr;
+    int _planControls = -1;
+    bool _needsRetraction = true, _needsQuadraticRetraction = true;
     bool _exact;
 };
 } // namespace

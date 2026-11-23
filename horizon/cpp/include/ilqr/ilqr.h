@@ -89,6 +89,9 @@ class IterativeLQR
      */
     struct ForwardPassResult;
     const ForwardPassResult &getIterationResult() const;
+    /** Cumulative actual fallback counts, deduplicated by immutable identity.
+     * Read after node evaluation has completed. */
+    std::vector<ilqr::CompatibilityCounter> compatibilitySummary() const;
 
     /**
      * @brief CallbackType
@@ -192,7 +195,8 @@ class IterativeLQR
     /**
      * @brief set the final cost
      * @param final_cost: a function with required signature (x, u) -> (l),
-     * even though the input 'u' is not used
+     * evaluated with the last control argument. Only terminal state
+     * derivatives are consumed; terminal control derivatives are ignored.
      */
     void setFinalCost(const casadi::Function &final_cost);
 
@@ -362,6 +366,7 @@ class IterativeLQR
     struct BatchedCostRegistration
     {
         std::shared_ptr<ilqr::BatchedCost> batch;
+        std::string name;
         std::vector<int> indices;
         Eigen::MatrixXd selected_states;
         bool full_horizon = false;
@@ -466,6 +471,10 @@ class IterativeLQR
     const int _N;
 
     std::string _globalization = "legacy";
+    std::string _compatibility_diagnostics = "once";
+    std::map<std::pair<const void *, ilqr::CompatibilityKind>, bool>
+        _reported_compatibility;
+    void reportCompatibility();
     double _damping = 1e-3, _stationarity_threshold = 1e-6;
     double _filter_violation_limit = 0;
     double _global_mu = 0;

@@ -493,10 +493,12 @@ kinematics, sphere placement, dense-SDF/self queries, tangent derivatives, and
 Gauss–Newton accumulation in `Kokkos::DefaultExecutionSpace`. Enable
 `HORIZON_WITH_KOKKOS`; the setup-only Pinocchio exporter additionally needs
 `HORIZON_WITH_PINOCCHIO`. The same implementation runs with CPU or CUDA Kokkos
-builds. Other Kokkos GPU backends have not been validated here.
+builds. Other Kokkos GPU backends have not been validated here. Link the
+`horizon_kokkos` target (it brings `ilqr` along); plain `ilqr` consumers never
+see Kokkos or CUDA.
 
 ```cpp
-Kokkos::ScopeGuard runtime; // outlives every cost and solver
+collision::KokkosRuntime runtime; // horizon/kokkos_runtime.h; outlives every cost and solver
 auto robot = collision::exportDeviceRobot(*pin_model, sphere_model);
 collision::DeviceCollisionCost cost(std::move(robot), sdf_grid, self_pairs,
                                      10000.); // squared residual weight
@@ -591,7 +593,7 @@ Kokkos's build selects the execution backend; changing solver node-thread count
 does not change that execution space.
 
 ```cpp
-Kokkos::ScopeGuard runtime; // before constructing batches/solvers
+collision::KokkosRuntime runtime; // before constructing batches/solvers
 // centers maps a complete stored state to SoA sphere centers. Extra task/foot
 // points may follow the collision spheres in each coordinate block.
 collision::KokkosCollisionBatch batch(centers, radii, sdf_grid, self_pairs);
@@ -661,10 +663,30 @@ and solver costs.
 
 For CUDA, build Kokkos with `Kokkos_ENABLE_CUDA=ON` and the correct architecture
 (`Kokkos_ARCH_AMPERE86=ON` for the RTX 3060), then configure Horizon in a separate
-build directory with `CMAKE_CXX_COMPILER=/path/to/kokkos/bin/nvcc_wrapper` and
-`Kokkos_DIR` pointing to that CUDA-enabled installation. CPU solver translation
-units use the wrapper's `--host-only` mode to avoid expensive device analysis of
-Eigen/Pinocchio/CasADi templates. Build `testKokkosCollision` and
+build directory with a normal host `CMAKE_CXX_COMPILER` (g++ or clang++),
+`CMAKE_CUDA_COMPILER=/path/to/nvcc`, and `Kokkos_DIR` pointing to that
+CUDA-enabled installation. Set `CMAKE_CUDA_HOST_COMPILER` if nvcc needs a
+particular host compiler (for example g++-11 with CUDA 12). Do not use
+`nvcc_wrapper` as the project C++ compiler. CMake compiles only
+`kokkos_collision.cpp`, `device_collision.cpp`, and the optional
+`benchmarkCollisionAccumulation.cpp` as CUDA; those portable Kokkos sources
+contain the device kernels. The first two form the separate `horizon_kokkos`
+static library, which links Kokkos privately; `ilqr` itself contains no device
+code and exports no Kokkos/CUDA usage requirements. Runtime initialization
+shares the collision device unit behind `KokkosRuntime`, and the public headers
+are Kokkos-free, so no Kokkos/CUDA headers, include paths or flags reach host
+callers. Use `KokkosRuntime` rather than `Kokkos::ScopeGuard` in application
+code: including `Kokkos_Core.hpp` from a CUDA Kokkos build requires compiling
+that file as CUDA. Solver code, bindings, tests, and examples compile and link
+with the host compiler; only targets linking `horizon_kokkos` get the Kokkos
+archives and CUDA runtime on their link line. CUDA device linking is only
+needed if relocatable device code is enabled, and is resolved inside the
+`horizon_kokkos` archive. Kokkos's global compiler
+launcher is disabled, and its exported CUDA flags apply only to CUDA compilation.
+
+Existing wrapper-based CMake caches must be recreated when changing compilers;
+remove the old cache or use `cmake --fresh` (CMake 3.24+), also removing wrapper
+flags such as `-ccbin` from `CMAKE_CXX_FLAGS`. Build `testKokkosCollision` and
 `benchmarkKyonTrajectory`, and run the same `--backend kokkos` command; the JSON
 execution space must read `Cuda`.
 
@@ -950,3 +972,60 @@ measurements without profiling when evaluating deployment performance.
 Check status before reading timing fields. This matters at finer grids: the
 contact model is bilateral, so solver convergence alone does not establish
 positive normal force or friction feasibility.
+
+### Tangent evaluation workspaces and compatibility diagnostics
+
+Geometry is cached in each node's `EvaluationContext::geometry`
+(`StateSpaceWorkspace`), keyed by space identity, evaluation generation, and
+exact stored base points. Current, predicted, stored-next, and trial roles have
+separate cache slots. Keep state-space objects alive while using their workspace.
+Context invalidation also invalidates geometry. Failed numerical computations
+are retried rather than cached. `StageGeometry` exposes tangent dimensions without
+requesting a retraction; its retraction is computed only when a compatibility
+consumer needs it. Matrix-based public stage entry points remain available.
+
+Set `ilqr.compatibility_diagnostics` to `"off"`, `"once"` (default), or
+`"verbose"`. Counters record actual numerical geometry, ambient native bridges,
+unsupported local compilation, generic transport, and opted-in unfused dynamics.
+Identities are registered during setup; worker threads increment node-local
+counters without logging or locking. The solver thread reports actionable
+reasons, deduplicated by source identity and fallback kind. The C++
+`compatibilitySummary()` API (Python: `getCompatibilitySummary()`) returns counts
+since the latest node setup
+(`updateIndices()` creates fresh contexts). Intentional Euclidean operations and
+small generic transport are quiet. Disable diagnostics and compile with
+`HORIZON_PROFILING=OFF` for wall-time comparisons.
+
+Mixed graphs prepare their tangent dispatch and coordinate mappings once per
+state-space/control layout. Native leaves can implement
+`TangentLinearization::hasTangentJacobianProduct()` and
+`valueAndTangentJacobianProduct()`; the default product multiplies a tangent
+Jacobian by arbitrary tangent seeds. Cached wrappers retain this capability.
+Supporting an ambient product does not veto a valid tangent mapping. Unproven
+chart mappings retain the compatibility path, including for exact Hessians.
+
+Symbolic geometry is registered separately from the numerical core through
+`registerStateSpaceSymbolicAdapter(typeid(MySpace), adapter)`. Register custom
+adapters before compiling local derivatives. Euclidean, quaternion, and product
+adapters retain the existing perturbation and exact-curvature behavior;
+unsupported spaces retain the ambient fallback.
+
+Combined native forward-dynamics evaluations use one ABA derivative computation
+(and its acceleration result), or one nominal contact KKT factorization reused
+by the derivative. Value-only calls retain their original routes.
+`dynamicsCounters()` reports explicit ABA value/derivative and contact
+factorization work. Pinocchio defect transport retains the globally scaled rank
+certification and affine-defect solve, and applies analytical transport with
+`dIntegrateTransport`. Within `1e-5` radians of a rotational logarithm branch cut,
+it retains the certified generic transport for numerical parity. Non-normalized
+stored configurations also retain the generic transport path.
+
+Terminal terms are evaluated with the last control argument. Only their state
+derivatives are consumed by the terminal backward initialization; terminal
+control derivatives remain ignored. Batched cost selections can be reordered,
+cleared, and restored using `setIndices()` followed by `updateIndices()`.
+
+Reproduction tools and measured acceptance results are in
+[the completion report](docs/tangent_completion_results.md). Timing limits are
+kept outside ordinary CTest. Kyon collision-call timing and counters are opt-in through
+`HORIZON_BENCH_INSTRUMENT=1`; leave it unset for wall-time runs.

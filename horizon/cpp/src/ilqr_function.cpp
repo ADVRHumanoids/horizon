@@ -1,3 +1,4 @@
+#include "ilqr/compatibility_diagnostics.h"
 #include "ilqr/function.h"
 #include "ilqr/state_space.h"
 #include <cstring>
@@ -111,14 +112,24 @@ class CachedFunction final : public Function, public TangentLinearization
         : Function(source.inputSize(), source.outputSize()),
           _source(source.clone()), _input(inputSize()), _value(outputSize())
     {
-        _tangent = dynamic_cast<TangentFunction *>(_source.get());
+        _tangent = dynamic_cast<TangentLinearization *>(_source.get());
+        if (_tangent && !_tangent->localInputSpace())
+        {
+            _tangent = nullptr;
+        }
         _jac.resize(outputSize(),
-                    _tangent ? _tangent->tangentInputSpace().tangentSize()
+                    _tangent ? _tangent->localInputSpace()->tangentSize()
                              : inputSize());
     }
     std::unique_ptr<Function> clone() const override
     {
         return std::make_unique<CachedFunction>(*_source);
+    }
+    void registerDiagnostics(CompatibilityDiagnostics &diagnostics,
+                             const void *identity = nullptr) override
+    {
+        Function::registerDiagnostics(diagnostics, identity);
+        _source->registerDiagnostics(diagnostics, identity);
     }
     bool hasHessian() const override
     {
@@ -126,7 +137,33 @@ class CachedFunction final : public Function, public TangentLinearization
     }
     const StateSpace *localInputSpace() const override
     {
-        return _tangent ? &_tangent->tangentInputSpace() : nullptr;
+        return _tangent ? _tangent->localInputSpace() : nullptr;
+    }
+    bool hasTangentJacobianProduct() const override
+    {
+        return _tangent && _tangent->hasTangentJacobianProduct();
+    }
+    void valueAndTangentJacobianProduct(Input x, MatrixInput directions,
+                                        VectorOutput value,
+                                        MatrixOutput product) override
+    {
+        if (!_tangent)
+        {
+            throw std::logic_error("cached tangent product unavailable");
+        }
+        if (!_tangent->hasTangentJacobianProduct())
+        {
+            linearize(x);
+            value = _value;
+            multiplyJacobian(_jac, directions, product);
+            return;
+        }
+        prepare(x);
+        _hasValue = false;
+        _tangent->valueAndTangentJacobianProduct(x, directions, _value,
+                                                 product);
+        _hasValue = true;
+        value = _value;
     }
     bool hasTangentHessian() const override
     {
@@ -183,7 +220,7 @@ class CachedFunction final : public Function, public TangentLinearization
         if (_tangent)
         {
             _projection.resize(_jac.cols(), inputSize());
-            _tangent->tangentInputSpace().tangentProjection(x, _projection);
+            _tangent->localInputSpace()->tangentProjection(x, _projection);
             jac.noalias() = _jac * _projection;
         }
         else
@@ -220,8 +257,8 @@ class CachedFunction final : public Function, public TangentLinearization
         if (_tangent)
         {
             _directions.resize(_jac.cols(), directions.cols());
-            _tangent->tangentInputSpace().projectDirections(x, directions,
-                                                            _directions);
+            _tangent->localInputSpace()->projectDirections(x, directions,
+                                                           _directions);
             multiplyJacobian(_jac, _directions, product);
         }
         else
@@ -262,7 +299,7 @@ class CachedFunction final : public Function, public TangentLinearization
     std::unique_ptr<Function> _source;
     Vector _input, _value;
     Matrix _jac, _projection, _directions;
-    TangentFunction *_tangent = nullptr;
+    TangentLinearization *_tangent = nullptr;
     bool _hasInput = false, _hasValue = false, _hasJac = false;
 };
 } // namespace
@@ -282,8 +319,14 @@ EvaluationContext::share(const std::shared_ptr<const Function> &function)
     }
     return it->second;
 }
+EvaluationContext::EvaluationContext()
+    : geometry(std::make_shared<StateSpaceWorkspace>()),
+      diagnostics(std::make_shared<CompatibilityDiagnostics>())
+{
+}
 void EvaluationContext::invalidate()
 {
+    geometry->invalidate();
     for (auto &[source, function] : _functions)
     {
         static_cast<CachedFunction &>(*function).invalidate();
