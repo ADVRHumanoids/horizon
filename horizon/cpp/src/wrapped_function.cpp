@@ -38,6 +38,7 @@ WrappedFunction &WrappedFunction::operator=(casadi::Function f)
     _out_matrix_sparse.clear();
     _rows.clear();
     _cols.clear();
+    _out_dense.clear();
     _in_buf.clear();
     _iw.clear();
     _dw.clear();
@@ -76,6 +77,7 @@ WrappedFunction &WrappedFunction::operator=(casadi::Function f)
         sp.get_triplet(rows, cols);
         _rows.push_back(rows);
         _cols.push_back(cols);
+        _out_dense.push_back(sp.is_dense());
     }
 
     for (int i = _f.n_out(); i < _f.sz_res(); i++)
@@ -203,11 +205,23 @@ void WrappedFunction::call_accumulate(
                              on_timer_toc);
 #endif
 
-    // sum all outputs to out matrices
-    for (int i = 0; i < _f.n_out(); ++i)
+    // sum all outputs to out matrices; sparsity is cached at construction
+    // to keep CasADi accessors off this per-call path
+    for (std::size_t i = 0; i < _out_data.size(); ++i)
     {
-        csc_to_matrix_accu(_f.sparsity_out(i), _rows[i], _cols[i], _out_data[i],
-                           out[i]);
+        const auto &data = _out_data[i];
+        auto &matrix = out[i];
+        if (_out_dense[i])
+        {
+            matrix += Eigen::MatrixXd::Map(data.data(), matrix.rows(),
+                                           matrix.cols());
+            continue;
+        }
+        const auto &rows = _rows[i], &cols = _cols[i];
+        for (std::size_t k = 0; k < data.size(); ++k)
+        {
+            matrix(rows[k], cols[k]) += data[k];
+        }
     }
 }
 

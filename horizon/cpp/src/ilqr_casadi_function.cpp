@@ -30,17 +30,10 @@ int inputSize(const casadi::Function &f)
 bool canExpandLocal(const casadi::Function &f, int directions)
 {
     // Keep expansion bounded and exclude opaque calls or unsupported MX nodes.
+    // The input width is not limited: wide stages (e.g. floating-base robots)
+    // whose terms read few coordinates still expand to small SX graphs.
     if ((!f.is_a("SXFunction") && !f.is_a("MXFunction")) || directions > 256 ||
         f.size1_out(0) > 32 || f.n_instructions() > 200)
-    {
-        return false;
-    }
-    int inputs = 0;
-    for (int i = 0; i < f.n_in(); ++i)
-    {
-        inputs += f.size1_in(i);
-    }
-    if (inputs > 64)
     {
         return false;
     }

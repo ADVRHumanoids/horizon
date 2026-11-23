@@ -160,6 +160,7 @@ class WrappedFunction
     std::vector<double> _dw;
     std::vector<std::vector<casadi_int>> _rows;
     std::vector<std::vector<casadi_int>> _cols;
+    std::vector<char> _out_dense;
 
     casadi::Function _f;
 };
