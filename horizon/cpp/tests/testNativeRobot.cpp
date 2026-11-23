@@ -404,3 +404,26 @@ TEST(NativeRobot, OffManifoldStorageRetainsGenericTransportApplication)
     EXPECT_LT((A - expectedA).norm(), 1e-14);
     EXPECT_LT((B - expectedB).norm(), 1e-14);
 }
+
+TEST(NativeRobot, VectorSpaceJointsHaveIdentityCoordinates)
+{
+    Robot robot; // free flyer (nq 7, nv 6) + revolute arm
+    std::vector<int> identity;
+    robot.space->identityCoordinates(identity);
+    std::vector<int> expected(robot.model->nq, -1);
+    expected[7] = 6;
+    EXPECT_EQ(identity, expected);
+    ProductSpace state({robot.space,
+                        std::make_shared<EuclideanSpace>(robot.model->nv)});
+    state.identityCoordinates(identity);
+    ASSERT_EQ(int(identity.size()), robot.model->nq + robot.model->nv);
+    EXPECT_EQ(identity[7], 6);
+    for (int i = 0; i < robot.model->nv; ++i)
+    {
+        EXPECT_EQ(identity[robot.model->nq + i], robot.model->nv + i);
+    }
+    // The identity claim is exact: integrate adds on those coordinates.
+    Vector dv = Vector::LinSpaced(robot.model->nv, -.8, 1.3), out(robot.q.size());
+    robot.space->integrate(robot.q, dv, out);
+    EXPECT_DOUBLE_EQ(out[7], robot.q[7] + dv[6]);
+}

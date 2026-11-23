@@ -71,6 +71,62 @@ bool selection(const casadi::MX &expression,
     return true;
 }
 
+// Row-wise variant of selection(): the graph value read by each row that is a
+// pure selection, or -1 for rows that need a numerical CasADi operation.
+std::vector<int> selectedRows(const casadi::MX &expression,
+                              const std::vector<casadi::MX> &symbols,
+                              const std::vector<int> &indices)
+{
+    std::vector<int> rows(expression.size1(), -1);
+    const auto input = casadi::MX::vertcat(symbols);
+    const auto zero = casadi::MX::zeros(input.size1());
+    const auto J = casadi::MX::jacobian(expression, input);
+    // Rows with input-independent Jacobians are exactly affine: their value
+    // at zero input gives the numeric slope and offset.
+    const auto slopes = casadi::MX::substitute(J, input, zero);
+    const auto offset = casadi::MX::substitute(expression, input, zero);
+    if (!casadi::MX::symvar(slopes).empty() ||
+        !casadi::MX::symvar(offset).empty())
+    {
+        return rows;
+    }
+    const auto jac = casadi::MX::evalf(slopes);
+    const auto off = casadi::MX::evalf(offset);
+    const auto structure = casadi::MX::jacobian_sparsity(J, input);
+    const auto sp = jac.sparsity();
+    const auto nonzeros = jac.nonzeros();
+    std::vector<int> column(expression.size1(), -1);
+    std::vector<bool> valid(expression.size1(), true);
+    for (casadi_int c = 0; c < sp.size2(); ++c)
+    {
+        for (auto k = sp.colind(c); k < sp.colind(c + 1); ++k)
+        {
+            const auto r = sp.row(k);
+            if (nonzeros[k] == 0)
+            {
+                continue;
+            }
+            valid[r] = valid[r] && nonzeros[k] == 1 && column[r] == -1;
+            column[r] = int(c);
+        }
+    }
+    // Rows of the Jacobian sparsity index the column-major entries of J; any
+    // dependence of a slope on the input disqualifies its row.
+    const auto m = expression.size1();
+    for (casadi_int k = 0; k < structure.nnz(); ++k)
+    {
+        valid[structure.row(k) % m] = false;
+    }
+    for (casadi_int r = 0; r < m; ++r)
+    {
+        if (valid[r] && column[r] >= 0 && double(off(r)) == 0)
+        {
+            rows[r] = indices[column[r]];
+        }
+    }
+    return rows;
+}
+
 Operation symbolicOperation(const std::string &name,
                             const casadi::MX &expression,
                             const std::vector<casadi::MX> &symbols,
@@ -178,17 +234,23 @@ int euclideanDirection(const StateSpace &space, int index, int storage_offset,
     return -2;
 }
 
+// Maps each tangent column of a native call's local input space to a stage
+// direction (directions[j] >= 0), to the graph value whose directional row it
+// reads (chained[j] >= 0, Euclidean components only), or to nothing (both -1:
+// the input does not structurally depend on the stage state or controls).
 bool nativeDirections(const StateSpace &input_space, const StateSpace &state,
                       int control_size, int graph_inputs,
+                      const std::vector<bool> &dependent,
                       const std::vector<int> &indices, int &cursor,
-                      std::vector<int> &directions)
+                      std::vector<int> &directions, std::vector<int> &chained)
 {
     if (const auto *product = dynamic_cast<const ProductSpace *>(&input_space))
     {
         for (const auto &component : product->components())
         {
             if (!nativeDirections(*component, state, control_size, graph_inputs,
-                                  indices, cursor, directions))
+                                  dependent, indices, cursor, directions,
+                                  chained))
             {
                 return false;
             }
@@ -200,47 +262,62 @@ bool nativeDirections(const StateSpace &input_space, const StateSpace &state,
     {
         return false;
     }
+    const int ns = state.stateSize();
     if (dynamic_cast<const EuclideanSpace *>(&input_space))
     {
-        if (size == 0)
-        {
-            return true;
-        }
-        const int first = indices[cursor], ns = state.stateSize();
         for (int i = 0; i < size; ++i)
         {
             const int index = indices[cursor + i];
-            if (index != first + i || index < 0 || index >= graph_inputs)
+            int direction = -1, chain = -1;
+            if (index < 0)
             {
                 return false;
             }
-            int direction = -1;
             if (index < ns)
             {
                 direction = euclideanDirection(state, index, 0, 0);
                 if (direction == -2)
                 {
-                    return false;
+                    direction = -1;
+                    chain = index;
                 }
             }
             else if (index < ns + control_size)
             {
                 direction = state.tangentSize() + index - ns;
             }
+            else if (index >= graph_inputs && dependent[index])
+            {
+                chain = index;
+            }
             directions.push_back(direction);
+            chained.push_back(chain);
         }
     }
     else
     {
         int offset = 0;
-        if (!matchingComponent(state, input_space, indices, cursor, 0, 0,
-                               offset))
+        if (matchingComponent(state, input_space, indices, cursor, 0, 0,
+                              offset))
         {
-            return false;
+            for (int i = 0; i < input_space.tangentSize(); ++i)
+            {
+                directions.push_back(offset + i);
+                chained.push_back(-1);
+            }
         }
-        for (int i = 0; i < input_space.tangentSize(); ++i)
+        else
         {
-            directions.push_back(offset + i);
+            for (int i = 0; i < size; ++i)
+            {
+                const int index = indices[cursor + i];
+                if (index < 0 || dependent[index])
+                {
+                    return false;
+                }
+            }
+            directions.insert(directions.end(), input_space.tangentSize(), -1);
+            chained.insert(chained.end(), input_space.tangentSize(), -1);
         }
     }
     cursor += size;
@@ -265,6 +342,9 @@ class GraphFunction final : public Function,
         {
             Workspace w;
             w.function = op.function->clone();
+            w.casadi = op.native
+                ? nullptr
+                : dynamic_cast<CasadiFunction *>(w.function.get());
             w.offset = size;
             w.input.resize(op.function->inputSize());
             for (int index : op.inputs)
@@ -327,15 +407,7 @@ class GraphFunction final : public Function,
         {
             throw std::invalid_argument("graph stage linearization mismatch");
         }
-        _stageDirections.setZero(inputSize(), nt + control_size);
-        if (_needsRetraction)
-        {
-            _stageDirections.topLeftCorner(ns, nt) = geometry.retraction();
-        }
-        _stageDirections.block(ns, nt, control_size, control_size)
-            .setIdentity();
-        forwardDirectional(input, _stageDirections, value, jac, &state_space,
-                           control_size);
+        forwardStage(input, geometry, nt + control_size, value, jac);
         if (!value.allFinite() || !jac.allFinite())
         {
             throw EvaluationError("graph stage linearization is not finite");
@@ -377,6 +449,10 @@ class GraphFunction final : public Function,
         {
             _directional.topLeftCorner(ns, nt) = geometry.retraction();
         }
+        else
+        {
+            seedIdentityCoordinates(_directional);
+        }
         _directional.block(ns, nt, control_size, control_size).setIdentity();
         for (size_t i = 0; i < _work.size(); ++i)
         {
@@ -405,6 +481,11 @@ class GraphFunction final : public Function,
                     {
                         result.col(w.nativeDirections[j]) += w.jac.col(j);
                     }
+                }
+                if (w.hasChained)
+                {
+                    addChained(w, w.jac, result);
+                    tangentSeeds(w, nd);
                 }
             }
             else
@@ -445,6 +526,27 @@ class GraphFunction final : public Function,
                 const int n = int(w.nativeDirections.size());
                 w.hess.resize(n, n);
                 local->weightedTangentHessian(w.input, weights, w.hess);
+                if (w.hasChained)
+                {
+                    // Chain rule through the chained inputs' directional rows;
+                    // their adjoint continues into the producing operations.
+                    w.product.noalias() = w.hess * w.tangentSeeds;
+                    hessian.noalias() +=
+                        w.tangentSeeds.transpose() * w.product;
+                    for (int a = 0; a < n; ++a)
+                    {
+                        const double g = w.jac.col(a).dot(weights);
+                        if (w.nativeDirections[a] >= 0)
+                        {
+                            gradient(w.nativeDirections[a]) += g;
+                        }
+                        else if (w.chained[a] >= 0)
+                        {
+                            _adjoint(w.chained[a]) += g;
+                        }
+                    }
+                    continue;
+                }
                 for (int a = 0; a < n; ++a)
                 {
                     const int ia = w.nativeDirections[a];
@@ -475,13 +577,25 @@ class GraphFunction final : public Function,
                 }
             }
         }
-        if (!_adjoint.head(ns).isZero(0))
+        if (!_needsQuadraticRetraction)
+        {
+            // Only identity-retraction coordinates are read: additive chart,
+            // zero curvature.
+            for (int i = 0; i < ns; ++i)
+            {
+                if (_identityTangent[i] >= 0)
+                {
+                    gradient(_identityTangent[i]) += _adjoint(i);
+                }
+            }
+        }
+        else if (!_adjoint.head(ns).isZero(0))
         {
             gradient.head(nt).noalias() +=
                 geometry.retraction().transpose() * _adjoint.head(ns);
         }
         gradient.tail(control_size) += _adjoint.segment(ns, control_size);
-        if (!_adjoint.head(ns).isZero(0))
+        if (_needsQuadraticRetraction && !_adjoint.head(ns).isZero(0))
         {
             _stageCurvature.resize(nt, nt);
             state.retractionHessian(input.head(ns), _adjoint.head(ns),
@@ -511,6 +625,19 @@ class GraphFunction final : public Function,
             return;
         }
         _needsRetraction = _needsQuadraticRetraction = false;
+        state.identityCoordinates(_identityTangent);
+        if (int(_identityTangent.size()) != state.stateSize())
+        {
+            _identityTangent.assign(state.stateSize(), -1);
+        }
+        // Structural dependence of every graph value on the stage state and
+        // controls (parameters and constants have zero directions).
+        std::vector<bool> dependent(_values.size(), false);
+        for (int j = 0; j < std::min(inputSize(), state.stateSize() + controls);
+             ++j)
+        {
+            dependent[j] = true;
+        }
         for (size_t i = 0; i < _work.size(); ++i)
         {
             auto &w = _work[i];
@@ -518,26 +645,102 @@ class GraphFunction final : public Function,
             w.local = dynamic_cast<TangentLinearization *>(w.function.get());
             const auto *space = w.local ? w.local->localInputSpace() : nullptr;
             w.nativeDirections.clear();
+            w.chained.clear();
             int cursor = 0;
             w.direct = op.native && space &&
                 nativeDirections(*space, state, controls, inputSize(),
-                                 op.inputs, cursor, w.nativeDirections) &&
+                                 dependent, op.inputs, cursor,
+                                 w.nativeDirections, w.chained) &&
                 cursor == int(op.inputs.size()) &&
                 w.nativeDirections.size() == size_t(space->tangentSize());
+            w.hasChained = false;
+            if (w.direct)
+            {
+                for (int c : w.chained)
+                {
+                    w.hasChained = w.hasChained || c >= 0;
+                }
+            }
             w.dispatch = !w.direct ? Workspace::Dispatch::Ambient
                 : w.local->hasTangentJacobianProduct()
                 ? Workspace::Dispatch::TangentProduct
                 : Workspace::Dispatch::TangentJacobian;
             w.localQuadratic = w.direct && w.local->hasTangentHessian();
-            for (int input : op.inputs)
+            // Ambient consumers need storage directions only for the stage
+            // inputs they structurally read; identity-retraction coordinates
+            // are seeded without evaluating Rx.
+            // Tangent dispatch reads stage storage only through chained
+            // Euclidean inputs.
+            const int m = w.function->outputSize();
+            const auto manifold = [&](int input) {
+                return input < state.stateSize() && _identityTangent[input] < 0;
+            };
+            std::vector<bool> read(op.inputs.size(), true);
+            const auto *casadi =
+                dynamic_cast<const CasadiFunction *>(w.function.get());
+            if (casadi)
             {
-                if (input < state.stateSize())
+                read.assign(op.inputs.size(), false);
+                for (auto column : casadi->jacobianColumns())
                 {
-                    _needsRetraction = _needsRetraction || !w.direct;
-                    _needsQuadraticRetraction =
-                        _needsQuadraticRetraction || !w.localQuadratic;
+                    read[column] = true;
                 }
             }
+            bool ambient = false, chained = false;
+            for (size_t j = 0; j < op.inputs.size(); ++j)
+            {
+                ambient = ambient || (read[j] && manifold(op.inputs[j]));
+            }
+            for (int c : w.chained)
+            {
+                chained = chained || (c >= 0 && manifold(c));
+            }
+            _needsRetraction =
+                _needsRetraction || chained || (ambient && !w.direct);
+            _needsQuadraticRetraction = _needsQuadraticRetraction || chained ||
+                (ambient && !w.localQuadratic);
+            if (casadi)
+            {
+                const auto &rows = casadi->jacobianRows();
+                const auto &cols = casadi->jacobianColumns();
+                for (size_t k = 0; k < rows.size(); ++k)
+                {
+                    if (dependent[op.inputs[cols[k]]])
+                    {
+                        dependent[w.offset + rows[k]] = true;
+                    }
+                }
+            }
+            else
+            {
+                bool any = false;
+                for (int input : op.inputs)
+                {
+                    any = any || dependent[input];
+                }
+                for (int r = 0; r < m; ++r)
+                {
+                    dependent[w.offset + r] = any;
+                }
+            }
+        }
+        // Direction rows of stage inputs are unit vectors (identity
+        // coordinates, controls), retraction rows, or structurally zero.
+        const int ns = state.stateSize(), nt = state.tangentSize();
+        _rowKind.assign(_values.size(), ZeroRow);
+        for (int i = 0; i < std::min(ns, inputSize()); ++i)
+        {
+            _rowKind[i] = _identityTangent[i] >= 0 ? _identityTangent[i]
+                : _needsRetraction                 ? DenseRow
+                                                   : ZeroRow;
+        }
+        for (int j = 0; j < controls && ns + j < inputSize(); ++j)
+        {
+            _rowKind[ns + j] = nt + j;
+        }
+        for (int v = inputSize(); v < int(_values.size()); ++v)
+        {
+            _rowKind[v] = dependent[v] ? DenseRow : ZeroRow;
         }
         _planState = &state;
         _planControls = controls;
@@ -582,11 +785,190 @@ class GraphFunction final : public Function,
         int offset;
         Vector input;
         Matrix jac, hess, inputJac, cross, product;
-        std::vector<int> nativeDirections;
-        bool localQuadratic = false, direct = false;
+        std::vector<int> nativeDirections, chained;
+        bool localQuadratic = false, direct = false, hasChained = false;
         TangentLinearization *local = nullptr;
+        CasadiFunction *casadi = nullptr;
         Matrix tangentSeeds;
     };
+    using RowMatrix =
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+    static constexpr int DenseRow = -1, ZeroRow = -2;
+    // _rows.row(target) += scale * direction row of graph value `source`.
+    void addRow(int target, double scale, int source)
+    {
+        const int kind = _rowKind[source];
+        if (kind >= 0)
+        {
+            _rows(target, kind) += scale;
+        }
+        else if (kind == DenseRow)
+        {
+            _rows.row(target) += scale * _rows.row(source);
+        }
+    }
+    // Materializes the direction row of graph value `source` (dst is zero).
+    template <typename Row> void seedRow(Row &&dst, int source)
+    {
+        const int kind = _rowKind[source];
+        if (kind >= 0)
+        {
+            dst(kind) = 1;
+        }
+        else if (kind == DenseRow)
+        {
+            dst = _rows.row(source);
+        }
+    }
+    // Stage forward mode: row-major direction rows, implicit unit seeds, and
+    // sparse CasADi Jacobian entries applied directly onto parent rows.
+    void forwardStage(Input x, const StageGeometry &geometry, int nd,
+                      VectorOutput value, MatrixOutput jac)
+    {
+        _values.head(inputSize()) = x;
+        _rows.resize(_values.size(), nd);
+        if (_needsRetraction)
+        {
+            const auto &R = geometry.retraction();
+            for (int i = 0; i < int(R.rows()); ++i)
+            {
+                if (_rowKind[i] == DenseRow)
+                {
+                    _rows.row(i).head(R.cols()) = R.row(i);
+                    _rows.row(i).tail(nd - R.cols()).setZero();
+                }
+            }
+        }
+        for (size_t i = 0; i < _work.size(); ++i)
+        {
+            auto &w = _work[i];
+            const auto &op = _operations[i];
+            const int m = w.function->outputSize(), off = w.offset;
+            for (size_t j = 0; j < op.inputs.size(); ++j)
+            {
+                w.input(j) = _values(op.inputs[j]);
+            }
+            auto result = _values.segment(off, m);
+            _rows.middleRows(off, m).setZero();
+            if (w.casadi)
+            {
+                const auto &nz =
+                    w.casadi->valueAndJacobianNonzeros(w.input, result);
+                const auto &rows = w.casadi->jacobianRows();
+                const auto &cols = w.casadi->jacobianColumns();
+                for (size_t k = 0; k < nz.size(); ++k)
+                {
+                    addRow(off + int(rows[k]), nz[k], op.inputs[cols[k]]);
+                }
+                continue;
+            }
+            auto *local = w.local;
+            const auto *local_space =
+                local ? local->localInputSpace() : nullptr;
+            const int nl = local_space ? local_space->tangentSize() : 0;
+            if (w.dispatch == Workspace::Dispatch::TangentJacobian)
+            {
+                _localJac.resize(m, nl);
+                local->valueAndTangentLinearization(w.input, result,
+                                                    _localJac);
+                for (int j = 0; j < nl; ++j)
+                {
+                    const int d = w.nativeDirections[j], c = w.chained[j];
+                    if (d >= 0)
+                    {
+                        for (int r = 0; r < m; ++r)
+                        {
+                            _rows(off + r, d) += _localJac(r, j);
+                        }
+                    }
+                    else if (c >= 0)
+                    {
+                        for (int r = 0; r < m; ++r)
+                        {
+                            addRow(off + r, _localJac(r, j), c);
+                        }
+                    }
+                }
+                continue;
+            }
+            _product.resize(m, nd);
+            if (w.dispatch == Workspace::Dispatch::TangentProduct)
+            {
+                w.tangentSeeds.setZero(nl, nd);
+                for (int j = 0; j < nl; ++j)
+                {
+                    if (w.nativeDirections[j] >= 0)
+                    {
+                        w.tangentSeeds(j, w.nativeDirections[j]) = 1;
+                    }
+                    else if (w.chained[j] >= 0)
+                    {
+                        seedRow(w.tangentSeeds.row(j), w.chained[j]);
+                    }
+                }
+                local->valueAndTangentJacobianProduct(w.input, w.tangentSeeds,
+                                                      result, _product);
+            }
+            else
+            {
+                if (op.native && local_space)
+                {
+                    CompatibilityDiagnostics::hit(
+                        op.function.get(), CompatibilityKind::AmbientBridge);
+                }
+                w.inputJac.setZero(op.inputs.size(), nd);
+                for (size_t j = 0; j < op.inputs.size(); ++j)
+                {
+                    seedRow(w.inputJac.row(j), op.inputs[j]);
+                }
+                w.function->valueAndJacobianProduct(w.input, w.inputJac,
+                                                    result, _product);
+            }
+            _rows.middleRows(off, m) = _product;
+        }
+        value = _values.tail(outputSize());
+        jac = _rows.bottomRows(outputSize());
+    }
+    // Tangent seeds of a direct native call: unit rows for mapped stage
+    // directions, directional rows of chained Euclidean inputs.
+    void tangentSeeds(Workspace &w, int directions)
+    {
+        const int n = int(w.nativeDirections.size());
+        w.tangentSeeds.setZero(n, directions);
+        for (int j = 0; j < n; ++j)
+        {
+            if (w.nativeDirections[j] >= 0)
+            {
+                w.tangentSeeds(j, w.nativeDirections[j]) = 1;
+            }
+            else if (w.chained[j] >= 0)
+            {
+                w.tangentSeeds.row(j) = _directional.row(w.chained[j]);
+            }
+        }
+    }
+    void addChained(const Workspace &w, const Matrix &jac,
+                    Eigen::Ref<Matrix> result)
+    {
+        for (int j = 0; j < int(w.chained.size()); ++j)
+        {
+            if (w.chained[j] >= 0)
+            {
+                result.noalias() +=
+                    jac.col(j) * _directional.row(w.chained[j]);
+            }
+        }
+    }
+    void seedIdentityCoordinates(Matrix &directions) const
+    {
+        for (int i = 0; i < int(_identityTangent.size()); ++i)
+        {
+            if (_identityTangent[i] >= 0)
+            {
+                directions(i, _identityTangent[i]) = 1;
+            }
+        }
+    }
     void forward(Input x, bool derivatives)
     {
         _values.head(inputSize()) = x;
@@ -651,11 +1033,11 @@ class GraphFunction final : public Function,
                                      VectorOutput value,
                                      MatrixOutput product) override
     {
-        forwardDirectional(x, directions, value, product, nullptr, 0);
+        forwardDirectional(x, directions, value, product);
     }
+    // Ambient forward mode for arbitrary storage directions.
     void forwardDirectional(Input x, MatrixInput directions, VectorOutput value,
-                            MatrixOutput product, const StateSpace *state,
-                            int control_size)
+                            MatrixOutput product)
     {
         _values.head(inputSize()) = x;
         _directional.resize(_values.size(), directions.cols());
@@ -668,64 +1050,15 @@ class GraphFunction final : public Function,
             {
                 w.input(j) = _values(op.inputs[j]);
             }
-            auto *local = w.local;
-            const auto *local_space =
-                local ? local->localInputSpace() : nullptr;
-            if (state && w.dispatch != Workspace::Dispatch::Ambient)
+            w.inputJac.resize(w.input.size(), directions.cols());
+            for (size_t j = 0; j < op.inputs.size(); ++j)
             {
-                if (w.dispatch == Workspace::Dispatch::TangentProduct)
-                {
-                    w.tangentSeeds.setZero(local_space->tangentSize(),
-                                           directions.cols());
-                    for (int j = 0; j < local_space->tangentSize(); ++j)
-                    {
-                        if (w.nativeDirections[j] >= 0)
-                        {
-                            w.tangentSeeds(j, w.nativeDirections[j]) = 1;
-                        }
-                    }
-                    local->valueAndTangentJacobianProduct(
-                        w.input, w.tangentSeeds,
-                        _values.segment(w.offset, w.function->outputSize()),
-                        _directional.middleRows(w.offset,
-                                                w.function->outputSize()));
-                    continue;
-                }
-                _localJac.resize(w.function->outputSize(),
-                                 local_space->tangentSize());
-                local->valueAndTangentLinearization(
-                    w.input,
-                    _values.segment(w.offset, w.function->outputSize()),
-                    _localJac);
-                auto result =
-                    _directional.middleRows(w.offset, w.function->outputSize());
-                result.setZero();
-                for (int j = 0; j < local_space->tangentSize(); ++j)
-                {
-                    if (w.nativeDirections[j] >= 0)
-                    {
-                        result.col(w.nativeDirections[j]) += _localJac.col(j);
-                    }
-                }
+                w.inputJac.row(j) = _directional.row(op.inputs[j]);
             }
-            else
-            {
-                if (op.native && local_space)
-                {
-                    CompatibilityDiagnostics::hit(
-                        op.function.get(), CompatibilityKind::AmbientBridge);
-                }
-                w.inputJac.resize(w.input.size(), directions.cols());
-                for (size_t j = 0; j < op.inputs.size(); ++j)
-                {
-                    w.inputJac.row(j) = _directional.row(op.inputs[j]);
-                }
-                w.function->valueAndJacobianProduct(
-                    w.input, w.inputJac,
-                    _values.segment(w.offset, w.function->outputSize()),
-                    _directional.middleRows(w.offset,
-                                            w.function->outputSize()));
-            }
+            w.function->valueAndJacobianProduct(
+                w.input, w.inputJac,
+                _values.segment(w.offset, w.function->outputSize()),
+                _directional.middleRows(w.offset, w.function->outputSize()));
         }
         value = _values.tail(outputSize());
         product = _directional.bottomRows(outputSize());
@@ -771,8 +1104,11 @@ class GraphFunction final : public Function,
     casadi::Function _symbolicStage;
     std::vector<Workspace> _work;
     Vector _values, _adjoint;
-    Matrix _derivative, _H, _directional, _identity, _stageDirections,
-        _localJac, _stageCurvature;
+    Matrix _derivative, _H, _directional, _identity, _localJac, _product,
+        _stageCurvature;
+    RowMatrix _rows;
+    std::vector<int> _rowKind;
+    std::vector<int> _identityTangent;
     const StateSpace *_planState = nullptr;
     int _planControls = -1;
     bool _needsRetraction = true, _needsQuadraticRetraction = true;
@@ -872,12 +1208,27 @@ void SymbolicFunctionManager::addExpression(
         std::vector<int> nativeIndices;
         if (!selection(call.argument, symbols, indices, nativeIndices))
         {
-            operations.push_back(
-                symbolicOperation(name + "_arg_" + std::to_string(i),
-                                  call.argument, symbols, indices, exact));
-            for (int j = 0; j < operations.back().function->outputSize(); ++j)
+            // Rows that select graph values feed the native call directly;
+            // only the remaining rows become a numerical CasADi argument.
+            nativeIndices = selectedRows(call.argument, symbols, indices);
+            std::vector<casadi_int> computed;
+            for (int r = 0; r < int(nativeIndices.size()); ++r)
             {
-                nativeIndices.push_back(offset++);
+                if (nativeIndices[r] < 0)
+                {
+                    computed.push_back(r);
+                }
+            }
+            if (!computed.empty())
+            {
+                operations.push_back(symbolicOperation(
+                    name + "_arg_" + std::to_string(i),
+                    call.argument(casadi::IM(computed), casadi::Slice()),
+                    symbols, indices, exact));
+            }
+            for (auto r : computed)
+            {
+                nativeIndices[r] = offset++;
             }
         }
         operations.push_back({call.function, std::move(nativeIndices), true});

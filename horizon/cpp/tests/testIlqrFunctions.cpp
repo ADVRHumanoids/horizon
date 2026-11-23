@@ -126,23 +126,29 @@ TEST(IlqrFunctions, GraphCombinesNativeManifoldAndEuclideanInputs)
          p = casadi::MX::sym("p");
     manager.addResidual("combined", {x, u, p},
                         sin(leaf(casadi::MX::vertcat({x, u, p}))));
+    // A computed Euclidean input is chained through its directional rows; a
+    // computed manifold input needs the ambient bridge.
     manager.addResidual("transformed", {x, u, p},
                         sin(leaf(casadi::MX::vertcat({x, u + 1, p}))));
+    manager.addResidual(
+        "manifold_transformed", {x, u, p},
+        sin(leaf(casadi::MX::vertcat({2 * x(casadi::Slice(0, 2)), x(2), u, p}))));
     auto direct = manager.at("combined").function->clone();
-    auto fallback = manager.at("transformed").function->clone();
+    auto chained = manager.at("transformed").function->clone();
+    auto fallback = manager.at("manifold_transformed").function->clone();
     Vector z(5), value(1), ambient_value(1);
     z << 1.2, .8, .3, -.2, .4;
     Matrix retract(3, 3), jac(1, 4), ambient(1, 4), seed = Matrix::Zero(5, 4);
     state.retractionJacobian(z.head(3), retract);
     seed.topLeftCorner(3, 3) = retract;
     seed(3, 3) = 1;
-    for (auto *function : {direct.get(), fallback.get()})
+    for (auto *function : {direct.get(), chained.get(), fallback.get()})
     {
         auto *stage = dynamic_cast<StageTangentLinearization *>(function);
         ASSERT_NE(stage, nullptr);
         projections->store(0);
         stage->valueAndStageLinearization(z, state, 1, retract, value, jac);
-        if (function == direct.get())
+        if (function != fallback.get())
         {
             EXPECT_EQ(projections->load(), 0);
         }
@@ -1176,6 +1182,87 @@ TEST(IlqrFunctions, TangentProductsAndExactGraphNeedNoCompatibilityGeometry)
     EXPECT_LT((product - df.transpose() * seeds).norm(), 1e-13);
 }
 
+TEST(IlqrFunctions, NativeCallsChainComputedEuclideanAndConstantManifoldInputs)
+{
+    auto products = std::make_shared<std::atomic<int>>(0);
+    auto state = std::make_shared<CallbackStateSpace>(
+        Vector::Ones(2), 2,
+        [](Input x, Input d, VectorOutput y)
+        {
+            y = x.array() * d.array().exp();
+        },
+        [](Input x, Input y, VectorOutput d)
+        {
+            d = (y.array() / x.array()).log();
+        });
+    auto inputSpace = std::make_shared<ProductSpace>(
+        std::vector<std::shared_ptr<const StateSpace>>{
+            state, std::make_shared<EuclideanSpace>(1)});
+    SymbolicFunctionManager manager;
+    auto leaf = manager.addNative(
+        "both_products",
+        std::make_shared<BothProductsLeaf>(inputSpace, products));
+    auto x = casadi::MX::sym("x", 2), u = casadi::MX::sym("u");
+    // The manifold rows select the state; only u*u + 3u is a CasADi argument.
+    manager.addCost("chained", {x, u},
+                    sin(leaf(casadi::MX::vertcat({x, u * u + 3 * u}))));
+    // A constant manifold argument has no stage directions.
+    manager.addResidual(
+        "constant", {x, u},
+        leaf(casadi::MX::vertcat({casadi::MX(casadi::DM({1.5, .7})), u})));
+    auto context = std::make_shared<EvaluationContext>();
+    Vector z(3);
+    z << 1.2, .8, -.4;
+    StageGeometry geometry(*state, z.head(2), context->geometry.get());
+    {
+        auto function = manager.at("chained").function->clone();
+        function->setEvaluationContext(context);
+        auto *linear =
+            dynamic_cast<StageTangentLinearization *>(function.get());
+        auto *quadratic =
+            dynamic_cast<StageTangentQuadratic *>(function.get());
+        ASSERT_NE(quadratic, nullptr);
+        linear->prepareStage(*state, 1);
+        Vector value(1), gradient(3);
+        Matrix jac(1, 3), hessian(3, 3);
+        linear->valueAndStageLinearizationLazy(z, *state, 1, geometry, value,
+                                               jac);
+        quadratic->valueAndStageQuadraticLazy(z, *state, 1, geometry, value,
+                                              gradient, hessian);
+        const double w = z[2] * z[2] + 3 * z[2], dw = 2 * z[2] + 3;
+        const double f = z[0] * z[0] + 2 * z[1] + w * w;
+        Vector df(3);
+        df << 2 * z[0] * z[0], 2 * z[1], 2 * w * dw;
+        Matrix ddf = Matrix::Zero(3, 3);
+        ddf.diagonal() << 4 * z[0] * z[0], 2 * z[1], 2 * dw * dw + 4 * w;
+        EXPECT_NEAR(value[0], std::sin(f), 1e-14);
+        EXPECT_LT((jac.transpose() - std::cos(f) * df).norm(), 1e-13);
+        EXPECT_LT((gradient - std::cos(f) * df).norm(), 1e-13);
+        EXPECT_LT(
+            (hessian - (std::cos(f) * ddf - std::sin(f) * df * df.transpose()))
+                .norm(),
+            1e-12);
+        EXPECT_EQ(context->geometry->retractionComputations(), 0u);
+    }
+    {
+        auto function = manager.at("constant").function->clone();
+        function->setEvaluationContext(context);
+        auto *linear =
+            dynamic_cast<StageTangentLinearization *>(function.get());
+        linear->prepareStage(*state, 1);
+        Vector value(1);
+        Matrix jac(1, 3);
+        linear->valueAndStageLinearizationLazy(z, *state, 1, geometry, value,
+                                               jac);
+        EXPECT_NEAR(value[0], 1.5 * 1.5 + 2 * .7 + z[2] * z[2], 1e-14);
+        Matrix expected(1, 3);
+        expected << 0, 0, 2 * z[2];
+        EXPECT_LT((jac - expected).norm(), 1e-14);
+    }
+    EXPECT_EQ(context->geometry->retractionComputations(), 0u);
+    EXPECT_EQ(context->geometry->projectionComputations(), 0u);
+}
+
 namespace
 {
 class PositiveAdapterSpace final : public StateSpace
@@ -1235,4 +1322,160 @@ TEST(IlqrFunctions,
     EXPECT_NEAR(double(result.at(0)), 1.2 * 1.2 + .09, 1e-14);
     EXPECT_NEAR(double(result.at(1)(0, 0)), 2 * 1.2 * 1.2, 1e-14);
     EXPECT_NEAR(double(result.at(2)(0, 0)), 4 * 1.2 * 1.2, 1e-14);
+}
+
+namespace
+{
+// f(q) = q0 * q1 on the positive-orthant chart q * exp(d).
+class OrthantProduct final : public TangentFunction
+{
+  public:
+    explicit OrthantProduct(std::shared_ptr<const StateSpace> space)
+        : TangentFunction(std::move(space), 1)
+    {
+    }
+    std::unique_ptr<Function> clone() const override
+    {
+        return std::make_unique<OrthantProduct>(*this);
+    }
+
+  private:
+    void evaluateImpl(Input q, VectorOutput value) override
+    {
+        value[0] = q[0] * q[1];
+    }
+    void tangentJacobian(Input q, MatrixOutput jac) override
+    {
+        jac(0, 0) = jac(0, 1) = q[0] * q[1];
+    }
+};
+std::shared_ptr<CallbackStateSpace> orthant()
+{
+    return std::make_shared<CallbackStateSpace>(
+        Vector::Ones(2), 2,
+        [](Input x, Input d, VectorOutput y)
+        {
+            y = x.array() * d.array().exp();
+        },
+        [](Input x, Input y, VectorOutput d)
+        {
+            d = (y.array() / x.array()).log();
+        });
+}
+} // namespace
+
+TEST(IlqrFunctions, EuclideanOnlyTermsUseLinearChartWithoutGeometry)
+{
+    // [manifold without symbolic adapter; R^2] state, R^2 control.
+    const auto manifold = orthant();
+    const auto state = std::make_shared<ProductSpace>(
+        std::vector<std::shared_ptr<const StateSpace>>{
+            manifold, std::make_shared<EuclideanSpace>(2)});
+    std::vector<int> identity;
+    state->identityCoordinates(identity);
+    EXPECT_EQ(identity, (std::vector<int>{-1, -1, 2, 3}));
+
+    auto x = casadi::MX::sym("x", 4), u = casadi::MX::sym("u", 2);
+    Vector x0(4), u0(2);
+    x0 << 1.3, .7, -.4, .9;
+    u0 << .2, -1.1;
+    auto call = [](const casadi::Function &f, const Vector &a, const Vector &b)
+    {
+        auto dm = [](const Vector &v)
+        { return casadi::DM(std::vector<double>(v.data(), v.data() + v.size())); };
+        return f(std::vector<casadi::DM>{dm(a), dm(b)});
+    };
+    auto dense = [](const casadi::DM &m)
+    {
+        Matrix out(m.size1(), m.size2());
+        for (int r = 0; r < out.rows(); ++r)
+        {
+            for (int c = 0; c < out.cols(); ++c)
+            {
+                out(r, c) = double(m(r, c));
+            }
+        }
+        return out;
+    };
+    // Reads velocity-like state entries and controls only.
+    const auto r = casadi::MX::vertcat(
+        {x(2) * u(0), sin(x(3)) + u(1) * u(1), x(2) * x(3)});
+    const auto expected = dense(call(casadi::Function("J", {x, u},
+                                                      {casadi::MX::jacobian(
+                                                          r, casadi::MX::vertcat({x, u}))}),
+                                     x0, u0)
+                                    .at(0));
+    // Tangent columns: manifold directions are structurally zero, Euclidean
+    // state and control columns are the ambient Jacobian columns.
+    Matrix reference = Matrix::Zero(3, 6);
+    reference.middleCols(2, 4) = expected.rightCols(4);
+    for (auto kind : {LocalDerivativeKind::Jacobian,
+                      LocalDerivativeKind::GaussNewton})
+    {
+        auto local = compileLocalDerivatives(
+            casadi::Function("r", {x, u}, {r}), *state, kind);
+        ASSERT_FALSE(local.is_null());
+        const auto out = call(local, x0, u0);
+        EXPECT_LT((dense(out.at(1)) - reference).norm(), 1e-13);
+        if (kind == LocalDerivativeKind::GaussNewton)
+        {
+            EXPECT_LT((dense(out.at(2)) - reference.transpose() * reference)
+                          .norm(),
+                      1e-12);
+        }
+    }
+    // Exact scalar cost: the additive chart has no curvature.
+    const auto l = casadi::MX::sumsqr(r);
+    auto exact = compileLocalDerivatives(casadi::Function("l", {x, u}, {l}),
+                                         *state,
+                                         LocalDerivativeKind::ExactScalar);
+    ASSERT_FALSE(exact.is_null());
+    const auto z = casadi::MX::vertcat({x, u});
+    const auto ambient = call(casadi::Function("H", {x, u},
+                                               {casadi::MX::hessian(l, z)}),
+                              x0, u0);
+    Matrix H = Matrix::Zero(6, 6);
+    H.bottomRightCorner(4, 4) = dense(ambient.at(0)).bottomRightCorner(4, 4);
+    EXPECT_LT((dense(call(exact, x0, u0).at(2)) - H).norm(), 1e-12);
+
+    // Reading a manifold coordinate, or a manifold-valued output, still
+    // requires real geometry.
+    EXPECT_TRUE(compileLocalDerivatives(
+                    casadi::Function("q", {x, u}, {x(0) * u(0)}), *state,
+                    LocalDerivativeKind::Jacobian)
+                    .is_null());
+    EXPECT_TRUE(compileLocalDerivatives(
+                    casadi::Function("f", {x, u},
+                                     {casadi::MX::vertcat({x(casadi::Slice(0, 2)),
+                                                           x(casadi::Slice(2, 4)) +
+                                                               u})}),
+                    *state, LocalDerivativeKind::Dynamics)
+                    .is_null());
+
+    // Graph: a native leaf on the manifold component plus an ambient CasADi
+    // op on the Euclidean state needs no retraction.
+    SymbolicFunctionManager manager;
+    auto leaf =
+        manager.addNative("product", std::make_shared<OrthantProduct>(manifold));
+    manager.addResidual("mixed", {x, u},
+                        casadi::MX::vertcat({leaf(x(casadi::Slice(0, 2))) * x(2),
+                                             x(3) * u(1)}));
+    auto function = manager.at("mixed").function->clone();
+    auto context = std::make_shared<EvaluationContext>();
+    function->setEvaluationContext(context);
+    auto *linear = dynamic_cast<StageTangentLinearization *>(function.get());
+    ASSERT_NE(linear, nullptr);
+    linear->prepareStage(*state, 2);
+    Vector input(6), value(2);
+    input << x0, u0;
+    Matrix jac(2, 6);
+    StageGeometry geometry(*state, x0, context->geometry.get());
+    linear->valueAndStageLinearizationLazy(input, *state, 2, geometry, value,
+                                           jac);
+    EXPECT_EQ(context->geometry->retractionComputations(), 0u);
+    const double p = x0[0] * x0[1];
+    Matrix expectedJac = Matrix::Zero(2, 6);
+    expectedJac.row(0) << p * x0[2], p * x0[2], p, 0, 0, 0;
+    expectedJac.row(1) << 0, 0, 0, u0[1], 0, x0[3];
+    EXPECT_LT((jac - expectedJac).norm(), 1e-13);
 }

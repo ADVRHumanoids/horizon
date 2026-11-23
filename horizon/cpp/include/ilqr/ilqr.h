@@ -444,7 +444,6 @@ class IterativeLQR
 
     bool should_stop();
 
-    void set_default_cost();
 
     bool fixed_initial_state();
 

@@ -105,6 +105,11 @@ void StateSpace::defectBlocks(std::vector<DefectBlock> &blocks) const
     blocks.push_back({0, tangentSize(), false});
 }
 
+void StateSpace::identityCoordinates(std::vector<int> &tangent_index) const
+{
+    tangent_index.assign(stateSize(), -1);
+}
+
 bool StateSpace::defectTransport(Input, Input, Input, MatrixOutput) const
 {
     return false;
@@ -492,6 +497,26 @@ void ProductSpace::defectBlocks(std::vector<DefectBlock> &blocks) const
     }
 }
 
+void ProductSpace::identityCoordinates(std::vector<int> &tangent_index) const
+{
+    tangent_index.clear();
+    std::vector<int> component;
+    int offset = 0;
+    for (const auto &space : _spaces)
+    {
+        space->identityCoordinates(component);
+        if (int(component.size()) != space->stateSize())
+        {
+            throw std::logic_error("invalid identity coordinate map");
+        }
+        for (int t : component)
+        {
+            tangent_index.push_back(t < 0 ? -1 : t + offset);
+        }
+        offset += space->tangentSize();
+    }
+}
+
 TangentFunction::TangentFunction(std::shared_ptr<const StateSpace> space,
                                  int nout)
     : Function(space ? space->stateSize() : 0, nout), _space(std::move(space))
@@ -742,6 +767,14 @@ void EuclideanSpace::differenceJacobians(Input, Input, MatrixOutput a,
     b.setIdentity();
 }
 
+void EuclideanSpace::identityCoordinates(std::vector<int> &tangent_index) const
+{
+    tangent_index.resize(_size);
+    for (int i = 0; i < _size; ++i)
+    {
+        tangent_index[i] = i;
+    }
+}
 void EuclideanSpace::defectBlocks(std::vector<DefectBlock> &blocks) const
 {
     blocks.push_back({0, _size, true});

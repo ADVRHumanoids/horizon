@@ -138,6 +138,28 @@ bool nearRotationBranch(const std::vector<std::pair<int, int>> &blocks,
     }
     return false;
 }
+// Standard non-composite joints with nq == nv (revolute, prismatic,
+// translation, helical, universal, spherical ZYX) are Pinocchio vector
+// spaces: integrate is coordinate-wise addition.
+std::vector<int> vectorSpaceCoordinates(const pinocchio::Model &model)
+{
+    std::vector<int> result(model.nq, -1);
+    for (pinocchio::JointIndex i = 1; i < model.njoints; ++i)
+    {
+        const auto &joint = model.joints[i];
+        if (joint.nq() == 0 || joint.nq() != joint.nv() ||
+            boost::get<pinocchio::JointModelComposite>(&joint.toVariant()) ||
+            joint.shortname().find("Mimic") != std::string::npos)
+        {
+            continue;
+        }
+        for (int k = 0; k < joint.nq(); ++k)
+        {
+            result[joint.idx_q() + k] = joint.idx_v() + k;
+        }
+    }
+    return result;
+}
 } // namespace
 
 PinocchioConfiguration::PinocchioConfiguration(
@@ -148,6 +170,12 @@ PinocchioConfiguration::PinocchioConfiguration(
     {
         throw std::invalid_argument("null Pinocchio model");
     }
+    _identity_coordinates = vectorSpaceCoordinates(*model);
+}
+void PinocchioConfiguration::identityCoordinates(
+    std::vector<int> &tangent_index) const
+{
+    tangent_index = _identity_coordinates;
 }
 int PinocchioConfiguration::stateSize() const
 {

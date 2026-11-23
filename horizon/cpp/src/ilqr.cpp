@@ -241,11 +241,6 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _u_lb.setConstant(_nu, _N, -inf);
     _u_ub.setConstant(_nu, _N, inf);
 
-    // a default cost so that it works out of the box
-    //  *) default intermediate cost -> l(x, u) = eps*|u|^2
-    //  *) default final cost        -> lf(x)   = eps*|xf|^2
-    set_default_cost();
-
     // add auglag cost
     for (int i = 0; i < _N + 1; i++)
     {
@@ -259,6 +254,9 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
 
         _cost[i].addCost(al);
     }
+
+    // create node evaluation contexts and register the bound costs
+    updateIndices();
 
     // worker threads
     if (n_threads > 0)
@@ -392,6 +390,7 @@ void IterativeLQR::setCost(std::vector<int> indices,
             inter_cost, *_space, ilqr::LocalDerivativeKind::ExactScalar);
         if (!local.is_null())
         {
+            local = IntermediateCostEntity::LocalBlocks(local, _nx, _nu, false);
             c->local = _codegen_enabled
                 ? utils::codegen(local, _codegen_workdir)
                 : local;
@@ -503,6 +502,7 @@ void IterativeLQR::setResidual(std::vector<int> indices,
             residual, *_space, ilqr::LocalDerivativeKind::GaussNewton);
         if (!local.is_null())
         {
+            local = IntermediateCostEntity::LocalBlocks(local, _nx, _nu, true);
             c->local = _codegen_enabled
                 ? utils::codegen(local, _codegen_workdir)
                 : local;
@@ -1453,31 +1453,6 @@ void IterativeLQR::report_result(const IterativeLQR::ForwardPassResult &fpres)
     _iter_cb(fpres);
 }
 
-void IterativeLQR::set_default_cost()
-{
-    const double dfl_cost_weight = 1e-160;
-
-    auto x = cs::SX::sym("x", _ns);
-    auto u = cs::SX::sym("u", _nu);
-
-    auto l =
-        cs::Function("dfl_cost", {x, u}, {dfl_cost_weight * cs::SX::sumsqr(u)},
-                     {"x", "u"}, {"l"});
-
-    auto lf =
-        cs::Function("dfl_cost_final", {x, u},
-                     {dfl_cost_weight * cs::SX::sumsqr(x)}, {"x", "u"}, {"l"});
-
-    std::vector<int> all_indices;
-    for (int i = 0; i < _N; i++)
-    {
-        all_indices.push_back(i);
-    }
-
-    setCost(all_indices, l);
-    setFinalCost(lf);
-}
-
 bool IterativeLQR::fixed_initial_state()
 {
     return _x_lb.col(0).allFinite() && _x_ub.col(0).allFinite() &&
@@ -1989,7 +1964,7 @@ void IterativeLQR::IntermediateCostEntity::quadratize(VecConstRef x,
 
 bool IterativeLQR::IntermediateCostEntity::quadratizeLocal(
     VecConstRef x, VecConstRef u, int k, const ilqr::StateSpace *,
-    const ilqr::StageGeometry &geometry, Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
+    const ilqr::StageGeometry &, Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
     Eigen::MatrixXd &P, Eigen::VectorXd &q, Eigen::VectorXd &r)
 {
     if (!local.is_valid())
@@ -1999,27 +1974,43 @@ bool IterativeLQR::IntermediateCostEntity::quadratizeLocal(
     local.setInput(0, x);
     local.setInput(1, u);
     set_param_inputs(param, k, local);
-    local.call();
-    const int nt = geometry.tangentSize(), nu = u.size();
-    const auto &value = local.getOutput(0);
-    const auto &jac = local.getOutput(1);
-    const auto &hess = local.getOutput(2);
-    Q += hess.topLeftCorner(nt, nt);
-    R += hess.bottomRightCorner(nu, nu);
-    P += hess.bottomLeftCorner(nu, nt);
-    if (gauss_newton)
-    {
-        q.noalias() += jac.leftCols(nt).transpose() * value.col(0);
-        r.noalias() += jac.rightCols(nu).transpose() * value.col(0);
-        _cost_eval = .5 * value.squaredNorm();
-    }
-    else
-    {
-        q += jac.leftCols(nt).row(0).transpose();
-        r += jac.rightCols(nu).row(0).transpose();
-        _cost_eval = value(0, 0);
-    }
+    _localCost.setZero(1, 1);
+    Eigen::Map<Eigen::MatrixXd> qm(q.data(), q.size(), 1),
+        rm(r.data(), r.size(), 1);
+    std::vector<Eigen::Ref<Eigen::MatrixXd>> out = {_localCost, qm, rm,
+                                                    Q,          R,  P};
+    local.call_accumulate(out);
+    _cost_eval = _localCost(0, 0);
     return true;
+}
+
+// Reshape local derivatives {value, jac, hess} into sparse accumulation
+// blocks {cost, q, r, Q, R, P}, so quadratization adds structural nonzeros
+// only, as the Euclidean path does, instead of expanding dense Hessians.
+casadi::Function IterativeLQR::IntermediateCostEntity::LocalBlocks(
+    const casadi::Function &local, int nt, int nu, bool gauss_newton)
+{
+    using casadi::MX;
+    using casadi::Slice;
+    std::vector<MX> inputs;
+    for (casadi_int i = 0; i < local.n_in(); ++i)
+    {
+        inputs.push_back(MX::sym(local.name_in(i), local.sparsity_in(i)));
+    }
+    const auto out = local(inputs);
+    const auto &value = out.at(0), &jac = out.at(1), &hess = out.at(2);
+    const auto Jx = jac(Slice(), Slice(0, nt)),
+               Ju = jac(Slice(), Slice(nt, nt + nu));
+    const auto cost = gauss_newton ? .5 * MX::sumsqr(value) : value;
+    const auto q = gauss_newton ? MX::mtimes(Jx.T(), value) : MX(Jx.T());
+    const auto r = gauss_newton ? MX::mtimes(Ju.T(), value) : MX(Ju.T());
+    casadi::Function blocks(
+        local.name() + "_blocks", inputs,
+        {cost, q, r, hess(Slice(0, nt), Slice(0, nt)),
+         hess(Slice(nt, nt + nu), Slice(nt, nt + nu)),
+         hess(Slice(nt, nt + nu), Slice(0, nt))},
+        local.name_in(), {"cost", "q", "r", "Q", "R", "P"});
+    return local.is_a("SXFunction") ? blocks.expand() : blocks;
 }
 
 std::string IterativeLQR::IntermediateCostEntity::getName()

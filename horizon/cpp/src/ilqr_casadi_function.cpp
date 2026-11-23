@@ -30,7 +30,7 @@ int inputSize(const casadi::Function &f)
 bool canExpandLocal(const casadi::Function &f, int directions)
 {
     // Keep expansion bounded and exclude opaque calls or unsupported MX nodes.
-    if ((!f.is_a("SXFunction") && !f.is_a("MXFunction")) || directions > 32 ||
+    if ((!f.is_a("SXFunction") && !f.is_a("MXFunction")) || directions > 256 ||
         f.size1_out(0) > 32 || f.n_instructions() > 200)
     {
         return false;
@@ -79,6 +79,70 @@ bool canExpandLocal(const casadi::Function &f, int directions)
     }
     return true;
 }
+
+// A map that structurally reads only identity-retraction coordinates is
+// differentiated exactly through x + E dx: those coordinates integrate
+// additively (zero curvature), and the remaining tangent directions have
+// structurally zero derivatives. No manifold geometry is evaluated.
+bool linearRetraction(const casadi::Function &f, const StateSpace &space,
+                      const casadi::MX &x, const casadi::MX &dx,
+                      casadi::MX &out)
+{
+    std::vector<int> tangent;
+    space.identityCoordinates(tangent);
+    if (int(tangent.size()) != space.stateSize())
+    {
+        return false;
+    }
+    const auto sp = f.jac_sparsity(0, 0);
+    std::vector<bool> used(space.stateSize(), false);
+    for (casadi_int c = 0; c < sp.size2(); ++c)
+    {
+        if (sp.colind(c + 1) > sp.colind(c))
+        {
+            if (tangent[c] < 0)
+            {
+                return false;
+            }
+            used[c] = true;
+        }
+    }
+    std::vector<casadi_int> rows, cols;
+    for (int i = 0; i < space.stateSize(); ++i)
+    {
+        if (used[i])
+        {
+            rows.push_back(i);
+            cols.push_back(tangent[i]);
+        }
+    }
+    const casadi::DM E(
+        casadi::Sparsity::triplet(space.stateSize(), space.tangentSize(), rows,
+                                  cols),
+        1.);
+    out = x + casadi::MX::mtimes(E, dx);
+    return true;
+}
+// Small numerical CasADi graphs run much faster in the SX virtual machine.
+casadi::Function expandIfPossible(const casadi::Function &f)
+{
+    if (!f.is_a("MXFunction"))
+    {
+        return f;
+    }
+    try
+    {
+        auto expanded = f.expand();
+        if (expanded.n_instructions() <= 20000)
+        {
+            return expanded;
+        }
+    }
+    catch (const std::exception &)
+    {
+    }
+    return f;
+}
 } // namespace
 
 casadi::Function compileLocalDerivatives(const casadi::Function &f,
@@ -109,7 +173,9 @@ casadi::Function compileLocalDerivatives(const casadi::Function &f,
     const int nt = space.tangentSize(), nu = f.size1_in(1);
     auto delta = MX::sym("local_delta", nt + nu);
     MX retracted;
-    if (!symbolicRetraction(space, args[0], delta(Slice(0, nt)), retracted))
+    if (!symbolicRetraction(space, args[0], delta(Slice(0, nt)), retracted) &&
+        (kind == LocalDerivativeKind::Dynamics ||
+         !linearRetraction(f, space, args[0], delta(Slice(0, nt)), retracted)))
     {
         return {};
     }
@@ -159,18 +225,19 @@ CasadiFunction::CasadiFunction(const casadi::Function &f, bool exact_hessian)
         offset += f.size1_in(i);
     }
     auto y = f(inputs).at(0);
-    _value = casadi::Function(f.name() + "_value", {z}, {y});
-    _jac = casadi::Function(f.name() + "_jacobian", {z}, {MX::jacobian(y, z)});
-    _linear = casadi::Function(f.name() + "_linearization", {z},
-                               {y, MX::jacobian(y, z)});
+    _value = expandIfPossible(casadi::Function(f.name() + "_value", {z}, {y}));
+    _jac = expandIfPossible(
+        casadi::Function(f.name() + "_jacobian", {z}, {MX::jacobian(y, z)}));
+    _linear = expandIfPossible(casadi::Function(
+        f.name() + "_linearization", {z}, {y, MX::jacobian(y, z)}));
     std::vector<casadi_int> unused;
     _linear.function().sparsity_out(0).get_triplet(_valueRows, unused);
     _linear.function().sparsity_out(1).get_triplet(_jacRows, _jacCols);
     if (exact_hessian)
     {
         auto w = MX::sym("weights", outputSize());
-        _hess = casadi::Function(f.name() + "_hessian", {z, w},
-                                 {MX::hessian(MX::dot(w, y), z)});
+        _hess = expandIfPossible(casadi::Function(
+            f.name() + "_hessian", {z, w}, {MX::hessian(MX::dot(w, y), z)}));
     }
 }
 std::unique_ptr<Function> CasadiFunction::clone() const
@@ -204,6 +271,29 @@ void CasadiFunction::valueAndJacobianImpl(Input x, VectorOutput v,
     _linear.call();
     v = _linear.getOutput(0);
     j = _linear.getOutput(1);
+}
+const std::vector<double> &
+CasadiFunction::valueAndJacobianNonzeros(Input x, VectorOutput value)
+{
+    _linear.setInput(0, x);
+    _linear.callRaw();
+    const auto &v = _linear.getOutputNonzeros(0);
+    const auto &j = _linear.getOutputNonzeros(1);
+    value.setZero();
+    for (size_t k = 0; k < v.size(); ++k)
+    {
+        value(_valueRows[k]) = v[k];
+    }
+    bool finite = value.allFinite();
+    for (double entry : j)
+    {
+        finite = finite && std::isfinite(entry);
+    }
+    if (!finite)
+    {
+        throw EvaluationError("CasADi linearization is not finite");
+    }
+    return j;
 }
 void CasadiFunction::valueAndJacobianProductImpl(Input x,
                                                  MatrixInput directions,

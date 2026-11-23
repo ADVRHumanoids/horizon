@@ -31,6 +31,7 @@ class PinocchioConfiguration final : public ilqr::StateSpace
     void differenceJacobians(ilqr::Input a, ilqr::Input b, ilqr::MatrixOutput A,
                              ilqr::MatrixOutput B) const override;
     void defectBlocks(std::vector<ilqr::DefectBlock> &blocks) const override;
+    void identityCoordinates(std::vector<int> &tangent_index) const override;
     bool defectTransport(ilqr::Input stored, ilqr::Input predicted,
                          ilqr::Input gap,
                          ilqr::MatrixOutput transport) const override;
@@ -42,6 +43,7 @@ class PinocchioConfiguration final : public ilqr::StateSpace
 
   private:
     const std::vector<std::pair<int, int>> _rotation_blocks;
+    std::vector<int> _identity_coordinates;
 };
 
 class PinocchioStep final : public ilqr::TangentDynamics

@@ -1,6 +1,8 @@
 #ifndef ILQR_IMPL_H
 #define ILQR_IMPL_H
 
+#include <cmath>
+
 #include "horizon/wrapped_function.h"
 #include "ilqr.h"
 
@@ -329,6 +331,7 @@ struct IterativeLQR::IntermediateCostEntity : CostEntityBase
                          Eigen::MatrixXd &Q, Eigen::MatrixXd &R,
                          Eigen::MatrixXd &P, Eigen::VectorXd &q,
                          Eigen::VectorXd &r) override;
+    /** Local accumulation blocks {cost, q, r, Q, R, P} in tangent coordinates. */
     casadi_utils::WrappedFunction local;
 
     std::string getName();
@@ -339,8 +342,12 @@ struct IterativeLQR::IntermediateCostEntity : CostEntityBase
 
     static casadi::Function Gradient(const casadi::Function &f);
     static casadi::Function Hessian(const casadi::Function &df);
+    /** {value, jac, hess} local derivatives -> {cost, q, r, Q, R, P}. */
+    static casadi::Function LocalBlocks(const casadi::Function &local, int nt,
+                                        int nu, bool gauss_newton);
 
   private:
+    Eigen::MatrixXd _localCost;
     // original cost
     casadi_utils::WrappedFunction l;
 
@@ -582,16 +589,21 @@ void set_param_inputs(
     std::shared_ptr<std::map<std::string, Eigen::MatrixXd>> params, int k,
     casadi_utils::WrappedFunction &f);
 
+// Any NaN or Inf entry makes the (vectorized) sum non-finite; the exact
+// diagnosis only runs on failure.
 #define THROW_NAN(mat)                                                         \
-    if ((mat).hasNaN())                                                        \
+    if (!std::isfinite((mat).sum()))                                           \
     {                                                                          \
-        throw std::runtime_error("[" + std::string(__func__) +                 \
-                                 "] NaN value detected in " #mat);             \
-    }                                                                          \
-    if (!mat.allFinite())                                                      \
-    {                                                                          \
-        throw std::runtime_error("[" + std::string(__func__) +                 \
-                                 "] Inf value detected in " #mat);             \
+        if ((mat).hasNaN())                                                    \
+        {                                                                      \
+            throw std::runtime_error("[" + std::string(__func__) +             \
+                                     "] NaN value detected in " #mat);         \
+        }                                                                      \
+        if (!(mat).allFinite())                                                \
+        {                                                                      \
+            throw std::runtime_error("[" + std::string(__func__) +             \
+                                     "] Inf value detected in " #mat);         \
+        }                                                                      \
     }
 
 #endif // ILQR_IMPL_H

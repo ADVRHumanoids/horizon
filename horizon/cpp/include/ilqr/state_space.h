@@ -43,6 +43,11 @@ class StateSpace
      * in this space's tangent coordinates. The default is one coupled block.
      */
     virtual void defectBlocks(std::vector<DefectBlock> &blocks) const;
+    /** For each storage coordinate i, the tangent index t such that
+     * integrate(x, dx)[i] == x[i] + dx[t] for every x and dx, or -1. Such
+     * coordinates have an identity retraction and zero curvature, so maps
+     * depending only on them need no manifold geometry. Default: none. */
+    virtual void identityCoordinates(std::vector<int> &tangent_index) const;
     /** Difference, its two Jacobians, transport from the prediction tangent
      * to the shooting-state tangent, and the transported affine defect.
      */
@@ -83,6 +88,7 @@ class EuclideanSpace final : public StateSpace
     void differenceJacobians(Input from, Input to, MatrixOutput a,
                              MatrixOutput b) const override;
     void defectBlocks(std::vector<DefectBlock> &blocks) const override;
+    void identityCoordinates(std::vector<int> &tangent_index) const override;
 
     bool defectTransport(Input stored, Input predicted, Input gap,
                          MatrixOutput transport) const override;
@@ -199,6 +205,7 @@ class ProductSpace final : public StateSpace
     void differenceJacobians(Input from, Input to, MatrixOutput a,
                              MatrixOutput b) const override;
     void defectBlocks(std::vector<DefectBlock> &blocks) const override;
+    void identityCoordinates(std::vector<int> &tangent_index) const override;
 
     bool defectTransport(Input stored, Input predicted, Input gap,
                          MatrixOutput transport) const override;

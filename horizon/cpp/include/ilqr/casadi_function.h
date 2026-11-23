@@ -61,6 +61,22 @@ class CasadiFunction final : public Function
     {
         return _exact_hessian;
     }
+    /** Input columns of the structurally nonzero Jacobian entries. */
+    const std::vector<casadi_int> &jacobianColumns() const
+    {
+        return _jacCols;
+    }
+    /** Output rows of the structurally nonzero Jacobian entries. */
+    const std::vector<casadi_int> &jacobianRows() const
+    {
+        return _jacRows;
+    }
+    /** Writes the value and returns the structurally nonzero Jacobian
+     * entries, ordered as jacobianRows()/jacobianColumns(). The reference is
+     * valid until the next evaluation. Throws EvaluationError if not finite.
+     */
+    const std::vector<double> &valueAndJacobianNonzeros(Input x,
+                                                        VectorOutput value);
 
   protected:
     void evaluateImpl(Input x, VectorOutput value) override;

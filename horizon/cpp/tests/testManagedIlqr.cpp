@@ -517,10 +517,11 @@ TEST(ManagedIlqr, CasadiLocalCostsAndConstraintsMatchAmbientFallback)
             ambient->setCost(scalar, g, Access::CasadiCost::Hessian(g));
         }
         auto local = std::make_shared<Access::CasadiCost>(*ambient);
-        local->local =
+        local->local = Access::CasadiCost::LocalBlocks(
             compileLocalDerivatives(gn ? res : scalar, *space,
                                     gn ? LocalDerivativeKind::GaussNewton
-                                       : LocalDerivativeKind::ExactScalar);
+                                       : LocalDerivativeKind::ExactScalar),
+            3, 1, gn);
         Access::Cost a(4, 1), b(4, 1);
         a.space = b.space = space;
         a.addCost(ambient);
@@ -648,7 +649,9 @@ TEST(ManagedIlqr, MixedGraphExactCostMatchesAmbientHessian)
     b.addCost(native);
     a.quadratize(state, control, 0);
     b.quadratize(state, control, 0);
-    EXPECT_EQ(*direct_calls, 1);
+    // The computed Euclidean argument u + p is chained, so both calls use
+    // the direct tangent Hessian.
+    EXPECT_EQ(*direct_calls, 2);
     EXPECT_LT((a.Q() - b.Q()).norm(), 1e-10);
     EXPECT_LT((a.P() - b.P()).norm(), 1e-10);
     EXPECT_LT((a.R() - b.R()).norm(), 1e-10);
@@ -1758,9 +1761,6 @@ TEST(ManagedIlqr, FullyDirectSweepRequestsNoCompatibilityGeometry)
             {{"ilqr.n_threads", threads},
              {"ilqr.compatibility_diagnostics", std::string("off")}},
             space);
-        solver.setIndices("dfl_cost", {});
-        solver.setIndices("dfl_cost_final", {});
-        solver.updateIndices();
         solver.setResidual(horizon::Nodes::all(), manager, "effort");
         solver.setParameterValue("p", Matrix::Constant(1, 5, .05));
         solver.setStateInitialGuess(Matrix::Constant(1, 5, 1.2));
