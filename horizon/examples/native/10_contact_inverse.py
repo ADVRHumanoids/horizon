@@ -67,7 +67,7 @@ def main():
 
     # Configure iLQR and its numerical tolerances.
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
-        "ilqr.enable_gn": True, "ilqr.huu_reg": 1e-4, "ilqr.constr_decomp_type": "svd",
+        "ilqr.enable_gn": True, "ilqr.huu_reg": 1e-4, "ilqr.constr_decomp_type": "qr",
         "ilqr.constraint_violation_threshold": 1e-7})
 
     # Solve; iLQR prints iteration progress by default.

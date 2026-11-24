@@ -62,7 +62,7 @@ def run(options):
         "ilqr.hxx_reg": 10.0 if options.globalization == "legacy" else 0.0,
         "ilqr.globalization": options.globalization,
         "ilqr.hxx_reg_growth_factor": 10.0,
-        "ilqr.constr_decomp_type": "svd", "ilqr.constraint_violation_threshold": 1e-7,
+        "ilqr.constr_decomp_type": "qr", "ilqr.constraint_violation_threshold": 1e-7,
         "ilqr.defect_norm_threshold": 1e-7,
         "ilqr.enable_auglag": True,
         "ilqr.rho_base": 100.0})
