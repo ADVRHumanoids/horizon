@@ -24,6 +24,17 @@ option(HORIZON_WITH_OPENVDB "Build OpenVDB distance-field support and mesh conve
 option(HORIZON_WITH_KOKKOS "Build Kokkos collision batches across shooting nodes" OFF)
 option(HORIZON_BENCH_KOKKOS_KERNELS "Build optional collision accumulation library comparison" OFF)
 option(HORIZON_TEST_KYON_COLLISION "Build integration test against the Kyon URDF" OFF)
+option(HORIZON_ENABLE_AVX2
+    "Compile host code with AVX2/FMA; the binaries require a CPU with AVX2" OFF)
+
+if(HORIZON_ENABLE_AVX2)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mavx2>
+                        $<$<COMPILE_LANGUAGE:CXX>:-mfma>)
+    # AVX raises Eigen's default alignment to 32 bytes, which changes the
+    # layout of Eigen members shared with libraries built without it
+    # (Pinocchio, casadi_kin_dyn). Keep the SSE alignment: same ABI, AVX code.
+    add_compile_definitions(EIGEN_MAX_ALIGN_BYTES=16)
+endif()
 
 if(${HORIZON_PROFILING})
     add_definitions(-DHORIZON_PROFILING)

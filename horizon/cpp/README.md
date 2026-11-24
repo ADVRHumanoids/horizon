@@ -716,6 +716,20 @@ Memcheck found no invalid accesses or definitely lost allocations; full leak
 checking reported 352 bytes as possibly lost in libgomp/pthread TLS allocation
 during OpenMP initialization.
 
+## Vectorized host builds
+
+The default build targets baseline x86-64, so Eigen uses SSE2 only. On CPUs
+with AVX2, configure `-DHORIZON_ENABLE_AVX2=ON` to compile host code with
+`-mavx2 -mfma`. It keeps `EIGEN_MAX_ALIGN_BYTES=16`, the alignment of a
+baseline build, so Eigen members shared with Pinocchio or `casadi_kin_dyn`
+keep their layout. The resulting binaries do not run on CPUs without AVX2.
+Leave the option off for redistributable packages.
+
+The 30 x 30 backward-pass products and KKT factorizations benefit most. On an
+i7-12700, the Kyon accelerated collision example (30 nodes) took 282 ms instead
+of 329 ms; the 100-node Spot `jump_twist` contact example with four threads
+took 6.3 ms instead of 8.1 ms per iteration. Iterates agree up to FMA rounding.
+
 ## Kyon fixed-foot trajectory benchmark
 
 `benchmarkKyonTrajectory` is built with `HORIZON_TEST_KYON_COLLISION=ON`.
