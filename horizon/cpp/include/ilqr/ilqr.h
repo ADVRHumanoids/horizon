@@ -7,6 +7,7 @@
 #include <casadi/casadi.hpp>
 #include <condition_variable>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -377,6 +378,12 @@ class IterativeLQR
 
     void linearize_quadratize_mt();
 
+    // Run task(i) for every intermediate node i in [0, N) on the thread
+    // pool; the calling thread takes the remainder nodes, then main_tail.
+    // Without a pool, runs serially. Rethrows the first worker exception.
+    void parallel_for_nodes(const std::function<void(int)> &task,
+                            const std::function<void()> &main_tail = {});
+
     void linearize_quadratize_thread_main(int istart, int iend);
 
     void report_result(const ForwardPassResult &fpres);
@@ -565,6 +572,8 @@ class IterativeLQR
     int _th_work_available_flag;
     std::atomic<bool> _th_exit;
     std::exception_ptr _th_exception;
+    std::function<void(int)> _th_task;
+    std::vector<double> _node_cost;
     std::mutex _prof_mutex;
 
     CallbackType _iter_cb;

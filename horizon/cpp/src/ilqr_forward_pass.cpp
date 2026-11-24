@@ -132,10 +132,15 @@ double IterativeLQR::compute_cost(const Eigen::MatrixXd &xtrj,
         item.second.setConstant(std::numeric_limits<double>::quiet_NaN());
     }
 
-    // intermediate cost
+    // intermediate cost: nodes evaluate in parallel, the sum stays in
+    // node order so the result does not depend on the thread count
+    _node_cost.resize(_N);
+    parallel_for_nodes(
+        [&](int i)
+        { _node_cost[i] = _cost[i].evaluate(xtrj.col(i), utrj.col(i), i); });
     for (int i = 0; i < _N; i++)
     {
-        cost += _cost[i].evaluate(xtrj.col(i), utrj.col(i), i) / _N;
+        cost += _node_cost[i] / _N;
 
         // optionally (TBD) save values of single costs acting on this node
         for (auto it : _cost[i].items)
@@ -280,11 +285,14 @@ double IterativeLQR::compute_defect(const Eigen::MatrixXd &xtrj,
     double defect = 0.0;
 
     // compute defects on given trajectory
+    parallel_for_nodes(
+        [&](int i)
+        {
+            _dyn[i].computeDefect(xtrj.col(i), utrj.col(i), xtrj.col(i + 1),
+                                  i, _tmp[i].defect);
+        });
     for (int i = 0; i < _N; i++)
     {
-        _dyn[i].computeDefect(xtrj.col(i), utrj.col(i), xtrj.col(i + 1), i,
-                              _tmp[i].defect);
-
         defect += _tmp[i].defect.lpNorm<1>();
 
         _fp_res->defect_values.col(i) = _tmp[i].defect;

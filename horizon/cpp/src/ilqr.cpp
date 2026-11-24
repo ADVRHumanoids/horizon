@@ -1347,7 +1347,37 @@ void IterativeLQR::linearize_quadratize_inner(int i)
 
 void IterativeLQR::linearize_quadratize_mt()
 {
+    parallel_for_nodes(
+        [this](int i) { linearize_quadratize_inner(i); },
+        [this]()
+        {
+            ilqr::CompatibilityDiagnostics::Scope terminal_scope(
+                _compatibility_diagnostics == "off"
+                    ? nullptr
+                    : _evaluation_contexts.back()->diagnostics.get());
+            _cost.back().quadratize(state(_N), input(_N - 1), _N);
+            _constraint.back().linearize(state(_N), input(_N - 1), _N);
+        });
+}
+
+void IterativeLQR::parallel_for_nodes(const std::function<void(int)> &task,
+                                      const std::function<void()> &main_tail)
+{
+    if (_th_pool.empty())
+    {
+        for (int i = 0; i < _N; i++)
+        {
+            task(i);
+        }
+        if (main_tail)
+        {
+            main_tail();
+        }
+        return;
+    }
+
     _th_exception = nullptr;
+    _th_task = task;
     {
         // wake up workers
         std::unique_lock lg(_th_work_avail_mtx);
@@ -1362,14 +1392,12 @@ void IterativeLQR::linearize_quadratize_mt()
     {
         for (int i = istart; i < _N; i++)
         {
-            linearize_quadratize_inner(i);
+            task(i);
         }
-        ilqr::CompatibilityDiagnostics::Scope terminal_scope(
-            _compatibility_diagnostics == "off"
-                ? nullptr
-                : _evaluation_contexts.back()->diagnostics.get());
-        _cost.back().quadratize(state(_N), input(_N - 1), _N);
-        _constraint.back().linearize(state(_N), input(_N - 1), _N);
+        if (main_tail)
+        {
+            main_tail();
+        }
     }
     catch (...)
     {
@@ -1390,6 +1418,7 @@ void IterativeLQR::linearize_quadratize_mt()
                                 });
         _th_done_flag = 0;
     }
+    _th_task = nullptr;
     if (_th_exception)
     {
         std::rethrow_exception(_th_exception);
@@ -1425,7 +1454,7 @@ void IterativeLQR::linearize_quadratize_thread_main(int istart, int iend)
         {
             for (int i = istart; i < iend; i++)
             {
-                linearize_quadratize_inner(i);
+                _th_task(i);
             }
         }
         catch (...)
