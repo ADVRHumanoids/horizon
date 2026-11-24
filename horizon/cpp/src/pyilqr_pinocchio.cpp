@@ -368,15 +368,20 @@ void bindIlqrPinocchio(py::module_ &m)
         .def(
             "contactDynamics",
             [](const PythonPinocchioModel &r, const py::iterable &input,
-               const horizon::ilqr::Matrix &actuation)
+               const horizon::ilqr::Matrix &actuation, bool activation,
+               double velocity_gain)
                 -> std::shared_ptr<horizon::ilqr::Function>
             {
+                horizon::kinematics::ContactDynamicsOptions options;
+                options.activation = activation;
+                options.velocity_gain = velocity_gain;
                 return std::make_shared<PinocchioContactDynamics>(
                     r.model, r.space, parseContacts(input), actuation, false,
-                    r.workspace);
+                    r.workspace, options);
             },
             py::arg("contacts"),
-            py::arg("actuation_matrix") = horizon::ilqr::Matrix())
+            py::arg("actuation_matrix") = horizon::ilqr::Matrix(),
+            py::arg("activation") = false, py::arg("velocity_gain") = 0.)
         .def_property_readonly("velocity_limits",
                                [](const PythonPinocchioModel &r)
                                {

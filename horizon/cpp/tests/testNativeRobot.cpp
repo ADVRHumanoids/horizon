@@ -239,6 +239,93 @@ TEST(NativeRobot, ContactForwardInverseAndActuationJacobians)
     }
 }
 
+TEST(NativeRobot, ContactActivationAndVelocityStabilization)
+{
+    Robot robot;
+    const int nv = robot.model->nv;
+    const Matrix S = Matrix::Identity(nv, nv).rightCols(nv - 1);
+    const Vector tau = Vector::LinSpaced(S.cols(), -.2, .3);
+    pin::Data data(*robot.model);
+    pin::forwardKinematics(*robot.model, data, robot.q, robot.v,
+                           Vector::Zero(nv));
+    pin::computeJointJacobians(*robot.model, data);
+    pin::updateFramePlacements(*robot.model, data);
+    Matrix J = Matrix::Zero(6, nv);
+    pin::getFrameJacobian(*robot.model, data, robot.foot,
+                          pin::LOCAL_WORLD_ALIGNED, J);
+    const Vector gamma =
+        pin::getFrameClassicalAcceleration(*robot.model, data, robot.foot,
+                                           pin::LOCAL_WORLD_ALIGNED)
+            .toVector();
+    for (int dimension : {3, 6})
+    {
+        for (double gain : {0., 7.})
+        {
+            SCOPED_TRACE(std::to_string(dimension) + " gain " +
+                         std::to_string(gain));
+            ContactDynamicsOptions options;
+            options.activation = true;
+            options.velocity_gain = gain;
+            PinocchioContactDynamics function(robot.model, robot.space,
+                                              {{"foot", dimension}}, S, false,
+                                              {}, options);
+            ASSERT_EQ(function.inputSize(),
+                      robot.model->nq + nv + S.cols() + 1);
+            Vector input(function.inputSize()),
+                result(function.outputSize());
+            for (double m : {1., 0., .4})
+            {
+                SCOPED_TRACE("activation " + std::to_string(m));
+                input << robot.q, robot.v, tau, m;
+                function.evaluate(input, result);
+                checkJacobian(function, input, 2e-5);
+                const Vector a = result.head(nv), f = result.tail(dimension);
+                const Matrix Jc = J.topRows(dimension);
+                Vector required = pin::rnea(*robot.model, data, robot.q,
+                                            robot.v, a);
+                EXPECT_LT((required - S * tau - m * Jc.transpose() * f).norm(),
+                          1e-10);
+                EXPECT_LT((m * (Jc * a + gamma.head(dimension) +
+                                gain * Jc * robot.v) -
+                           (m - 1) * f)
+                              .norm(),
+                          1e-10);
+            }
+            // Detached contacts reduce to unconstrained forward dynamics.
+            input << robot.q, robot.v, tau, 0.;
+            function.evaluate(input, result);
+            EXPECT_LT((result.head(nv) -
+                       pin::aba(*robot.model, data, robot.q, robot.v, S * tau))
+                          .norm(),
+                      1e-10);
+            EXPECT_EQ(result.tail(dimension).norm(), 0.);
+        }
+    }
+    // Without activation inputs the gain changes only the contact rows.
+    ContactDynamicsOptions stabilized;
+    stabilized.velocity_gain = 3.;
+    PinocchioContactDynamics function(robot.model, robot.space, {{"foot", 3}},
+                                      S, false, {}, stabilized);
+    Vector input(function.inputSize()), result(function.outputSize());
+    input << robot.q, robot.v, tau;
+    function.evaluate(input, result);
+    checkJacobian(function, input, 2e-5);
+    EXPECT_LT((J.topRows(3) * result.head(nv) + gamma.head(3) +
+               3. * J.topRows(3) * robot.v)
+                  .norm(),
+              1e-10);
+    ContactDynamicsOptions negative;
+    negative.velocity_gain = -1.;
+    EXPECT_THROW(PinocchioContactDynamics(robot.model, robot.space,
+                                          {{"foot", 3}}, S, false, {},
+                                          negative),
+                 std::invalid_argument);
+    EXPECT_THROW(PinocchioContactDynamics(robot.model, robot.space,
+                                          {{"foot", 3}}, Matrix(), true, {},
+                                          stabilized),
+                 std::invalid_argument);
+}
+
 TEST(NativeRobot, EmptyContactsAndInvalidSets)
 {
     Robot robot;

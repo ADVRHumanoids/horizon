@@ -89,10 +89,20 @@ class NativeRobot:
         arguments = (q, v, a) if gravity is None else (q, v, a, gravity)
         return self._operation("rnea", arguments, (gravity is not None,))
 
-    def contactDynamics(self, q, v, tau, contacts, actuation_matrix=None):
+    def contactDynamics(self, q, v, tau, contacts, actuation_matrix=None, activation=None,
+                        velocity_gain=0.):
+        """Rigid-contact forward dynamics: returns (vdot, world-aligned forces).
+
+        activation holds one value per contact (1 rigid, 0 detached, so the
+        force is zero), typically a per-node Problem parameter that encodes
+        the contact schedule. velocity_gain adds Baumgarte stabilization of
+        the contact velocity; 1/dt cancels it within one explicit step.
+        """
         setup = (tuple(contacts),)
-        options = {"actuation_matrix": self.actuation_matrix if actuation_matrix is None else np.asarray(actuation_matrix)}
-        value = self._operation("contactDynamics", (q, v, tau), setup, options)
+        options = {"actuation_matrix": self.actuation_matrix if actuation_matrix is None else np.asarray(actuation_matrix),
+                   "activation": activation is not None, "velocity_gain": float(velocity_gain)}
+        arguments = (q, v, tau) if activation is None else (q, v, tau, activation)
+        value = self._operation("contactDynamics", arguments, setup, options)
         return value[:self.nv], value[self.nv:]
 
     def forwardDynamics(self, q, v, tau, actuation_matrix=None):

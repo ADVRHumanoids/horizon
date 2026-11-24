@@ -41,7 +41,7 @@ def contact_equilibrium(robot, q, contacts, selection):
 
 
 def parse_options(nodes=30, iterations=50, dt=0.1, *, arm=False, default_urdf=None,
-                  action_choices=None, default_action=None):
+                  action_choices=None, default_action=None, backend_choices=None, horizon=2.):
     """Parse the options shared by every lesson, with lesson-specific defaults."""
     root = Path(__file__).resolve().parents[2] / "cpp"
     parser = argparse.ArgumentParser(description=__import__("__main__").__doc__,
@@ -61,12 +61,15 @@ def parse_options(nodes=30, iterations=50, dt=0.1, *, arm=False, default_urdf=No
     parser.add_argument("--viewer-port", type=int, default=8080, help="Viser server port (0 chooses an available port)")
     if action_choices is not None:
         parser.add_argument("--action", choices=action_choices, default=default_action)
+    if backend_choices is not None:
+        parser.add_argument("--backend", choices=backend_choices, default=backend_choices[0],
+                            help="robot model implementation")
     args = parser.parse_args()
     if (args.nodes < 2 or args.threads < 0 or args.max_iterations < 1 or not 0 <= args.viewer_port <= 65535
             or (args.dt is not None and (not np.isfinite(args.dt) or args.dt <= 0))):
         parser.error("nodes >= 2, threads >= 0, max-iterations >= 1, dt > 0, a valid port, and visualization-seconds >= 0 are required")
     if args.dt is None:
-        args.dt = 2. / args.nodes
+        args.dt = horizon / args.nodes
     return args
 
 

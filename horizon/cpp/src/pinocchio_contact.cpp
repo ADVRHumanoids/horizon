@@ -1,9 +1,11 @@
 #include "pinocchio_robot_internal.h"
+#include <Eigen/Cholesky>
 #include <Eigen/LU>
 #include <pinocchio/algorithm/crba.hpp>
 #include <pinocchio/algorithm/jacobian.hpp>
 #include <pinocchio/algorithm/rnea-derivatives.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
+#include <cmath>
 #include <set>
 
 namespace horizon::kinematics
@@ -51,12 +53,25 @@ std::shared_ptr<const ilqr::StateSpace>
 contactInput(const std::shared_ptr<const pinocchio::Model> &model,
              const std::shared_ptr<const PinocchioConfiguration> &space,
              const std::vector<ContactSpec> &contacts,
-             const ilqr::Matrix &actuation, bool inverse)
+             const ilqr::Matrix &actuation, bool inverse,
+             const ContactDynamicsOptions &options)
 {
     const int ntau = torqueSize(model, actuation);
+    if (inverse && (options.activation || options.velocity_gain != 0.))
+    {
+        throw std::invalid_argument(
+            "contact activation and velocity stabilization are forward-only");
+    }
+    if (!std::isfinite(options.velocity_gain) || options.velocity_gain < 0.)
+    {
+        throw std::invalid_argument(
+            "contact velocity gain must be finite and nonnegative");
+    }
+    const int activations =
+        options.activation ? static_cast<int>(contacts.size()) : 0;
     return detail::product(model, space,
                            inverse ? 2 * model->nv + contactSize(contacts)
-                                   : model->nv + ntau);
+                                   : model->nv + ntau + activations);
 }
 int contactOutput(const std::shared_ptr<const pinocchio::Model> &model,
                   const std::vector<ContactSpec> &contacts, bool inverse)
@@ -73,9 +88,21 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
 {
     std::vector<ContactSpec> contacts;
     std::vector<pinocchio::FrameIndex> frames;
+    ContactDynamicsOptions options;
     ilqr::Matrix actuation, J, K;
-    ilqr::Vector gamma, solution;
+    // gamma: classical contact acceleration at vdot = 0. contact_velocity:
+    // J v. active: the activation of each contact row (ones without
+    // activation inputs).
+    ilqr::Vector gamma, contact_velocity, active, solution;
+    // The KKT matrix [M, -J^T D; D J, I - D] is factored through the
+    // Cholesky factors of M and of its contact Schur complement
+    // S = D J M^-1 J^T D + I - D, SPD for activations in [0, 1]. A full
+    // pivoting LU of K is the fallback when either factor is unreliable.
+    Eigen::LLT<ilqr::Matrix> mass_factor, schur_factor;
+    ilqr::Matrix minv_jt_d, schur, M;
+    ilqr::Vector h;
     Eigen::FullPivLU<ilqr::Matrix> factor;
+    bool structured = false;
     // Inverse-mode workspaces, reused across calls.
     PinocchioModelWorkspace::ForceVector fext;
     std::vector<Eigen::Matrix3d> rotations;
@@ -86,11 +113,13 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
     Impl(std::shared_ptr<const pinocchio::Model> model,
          std::shared_ptr<const PinocchioConfiguration> space,
          std::vector<ContactSpec> contacts, ilqr::Matrix actuation,
-         bool inverse, std::shared_ptr<PinocchioModelWorkspace> workspace)
+         bool inverse, std::shared_ptr<PinocchioModelWorkspace> workspace,
+         ContactDynamicsOptions options)
         : PinocchioRobotImplBase(std::move(model), std::move(space),
                                  std::move(workspace)),
-          contacts(std::move(contacts)), actuation(std::move(actuation)),
-          inverse(inverse), nc(contactSize(this->contacts))
+          contacts(std::move(contacts)), options(options),
+          actuation(std::move(actuation)), inverse(inverse),
+          nc(contactSize(this->contacts))
     {
         if (this->actuation.rows() == 0 && this->actuation.cols() == 0)
         {
@@ -114,6 +143,8 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
         frame_jacobian.setZero(6, this->model.nv);
         J.resize(nc, this->model.nv);
         gamma.resize(nc);
+        contact_velocity.resize(nc);
+        active.setOnes(nc);
         K.resize(this->model.nv + nc, this->model.nv + nc);
         solution.resize(K.rows());
     }
@@ -138,6 +169,26 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
             J.middleRows(offset, n) = frame_jac.topRows(n);
             gamma.segment(offset, n) = acceleration.head(n);
             offset += n;
+        }
+        contact_velocity.noalias() = J * v;
+    }
+    int torques() const
+    {
+        return actuation.cols();
+    }
+    // Expand one activation per contact to its rows.
+    void activate(ilqr::Input z)
+    {
+        if (!options.activation)
+        {
+            return;
+        }
+        const auto m = z.tail(contacts.size());
+        int offset = 0;
+        for (std::size_t i = 0; i < contacts.size(); ++i)
+        {
+            active.segment(offset, contacts[i].dimension).setConstant(m[i]);
+            offset += contacts[i].dimension;
         }
     }
     // Contact forces (world-aligned, at the contact frames) as joint-local
@@ -220,31 +271,106 @@ struct PinocchioContactDynamics::Impl : detail::PinocchioRobotImplBase
             offset += n;
         }
     }
-    void solve(ilqr::Input v, ilqr::Input tau)
+    static bool reliable(const Eigen::LLT<ilqr::Matrix> &llt)
     {
+        if (llt.info() != Eigen::Success)
+        {
+            return false;
+        }
+        const auto d = llt.matrixLLT().diagonal();
+        if (d.size() == 0)
+        {
+            return true;
+        }
+        const double lo = d.minCoeff(), hi = d.maxCoeff();
+        // Squared pivots, as the 1e-12 LU threshold applies to K itself.
+        return std::isfinite(hi) && lo > 0. && lo * lo > 1e-12 * hi * hi;
+    }
+    bool factorStructured()
+    {
+        mass_factor.compute(M);
+        if (!reliable(mass_factor))
+        {
+            return false;
+        }
+        minv_jt_d = J.transpose() * active.asDiagonal();
+        mass_factor.solveInPlace(minv_jt_d);
+        schur.noalias() = active.asDiagonal() * J * minv_jt_d;
+        schur.diagonal() += ilqr::Vector::Ones(nc) - active;
+        schur_factor.compute(schur);
+        return reliable(schur_factor);
+    }
+    // Solve K X = R, R = [R1; R2]: S Y = R2 - D J M^-1 R1,
+    // X = M^-1 R1 + M^-1 J^T D Y.
+    template <typename Rhs>
+    ilqr::Matrix kktSolve(const Rhs &rhs) const
+    {
+        if (!structured)
+        {
+            return factor.solve(rhs);
+        }
+        const int nv = model.nv;
+        ilqr::Matrix result(rhs.rows(), rhs.cols());
+        auto x = result.topRows(nv);
+        auto y = result.bottomRows(nc);
+        x = mass_factor.solve(rhs.topRows(nv));
+        y = rhs.bottomRows(nc);
+        y.noalias() -= active.asDiagonal() * (J * x);
+        schur_factor.solveInPlace(y);
+        x.noalias() += minv_jt_d * y;
+        return result;
+    }
+    void solve(ilqr::Input z)
+    {
+        const auto v = z.segment(model.nq, model.nv),
+                   tau = z.segment(model.nq + model.nv, torques());
+        activate(z);
         constraints(v);
-        ilqr::Matrix M = pinocchio::crba(model, data(), q);
+        M = pinocchio::crba(model, data(), q);
         detail::symmetric(M);
-        const ilqr::Vector h = pinocchio::nonLinearEffects(model, data(), q, v);
+        h = pinocchio::nonLinearEffects(model, data(), q, v);
         K.setZero();
         K.topLeftCorner(model.nv, model.nv) = M;
-        K.topRightCorner(model.nv, nc) = -J.transpose();
-        K.bottomLeftCorner(nc, model.nv) = J;
+        K.topRightCorner(model.nv, nc) = -J.transpose() * active.asDiagonal();
+        K.bottomLeftCorner(nc, model.nv) = active.asDiagonal() * J;
+        K.bottomRightCorner(nc, nc).diagonal() =
+            ilqr::Vector::Ones(nc) - active;
         ++counters.contact_kkt_factorizations;
-        factor.compute(K);
-        factor.setThreshold(1e-12);
-        if (!factor.isInvertible())
+        structured = factorStructured();
+        if (!structured)
         {
-            throw ilqr::EvaluationError(
-                "singular contact dynamics: contact rows must be independent "
-                "and mass matrix invertible");
+            factor.compute(K);
+            factor.setThreshold(1e-12);
+            if (!factor.isInvertible())
+            {
+                throw ilqr::EvaluationError(
+                    "singular contact dynamics: contact rows must be "
+                    "independent and mass matrix invertible");
+            }
         }
         ilqr::Vector rhs(K.rows());
         rhs.head(model.nv) = actuation * tau - h;
-        rhs.tail(nc) = -gamma;
-        solution = factor.solve(rhs);
-        if (!solution.allFinite() ||
-            (K * solution - rhs).norm() > 1e-8 * (1 + rhs.norm()))
+        rhs.tail(nc) = -active.cwiseProduct(
+            gamma + options.velocity_gain * contact_velocity);
+        solution = kktSolve(rhs);
+        const auto failed = [&] {
+            return !solution.allFinite() ||
+                (K * solution - rhs).norm() > 1e-8 * (1 + rhs.norm());
+        };
+        if (structured && failed())
+        {
+            structured = false;
+            factor.compute(K);
+            factor.setThreshold(1e-12);
+            if (!factor.isInvertible())
+            {
+                throw ilqr::EvaluationError(
+                    "singular contact dynamics: contact rows must be "
+                    "independent and mass matrix invertible");
+            }
+            solution = factor.solve(rhs);
+        }
+        if (failed())
         {
             throw ilqr::EvaluationError("contact dynamics KKT solve failed");
         }
@@ -254,12 +380,14 @@ PinocchioContactDynamics::PinocchioContactDynamics(
     std::shared_ptr<const pinocchio::Model> model,
     std::shared_ptr<const PinocchioConfiguration> space,
     std::vector<ContactSpec> contacts, ilqr::Matrix actuation, bool inverse,
-    std::shared_ptr<PinocchioModelWorkspace> workspace)
-    : TangentFunction(contactInput(model, space, contacts, actuation, inverse),
-                      contactOutput(model, contacts, inverse)),
+    std::shared_ptr<PinocchioModelWorkspace> workspace,
+    ContactDynamicsOptions options)
+    : TangentFunction(
+          contactInput(model, space, contacts, actuation, inverse, options),
+          contactOutput(model, contacts, inverse)),
       _impl(std::make_unique<Impl>(std::move(model), std::move(space),
                                    std::move(contacts), std::move(actuation),
-                                   inverse, std::move(workspace)))
+                                   inverse, std::move(workspace), options))
 {
 }
 PinocchioContactDynamics::~PinocchioContactDynamics() = default;
@@ -267,7 +395,7 @@ std::unique_ptr<ilqr::Function> PinocchioContactDynamics::clone() const
 {
     return std::make_unique<PinocchioContactDynamics>(
         _impl->source, _impl->space, _impl->contacts, _impl->actuation,
-        _impl->inverse, _impl->workspace_prototype);
+        _impl->inverse, _impl->workspace_prototype, _impl->options);
 }
 void PinocchioContactDynamics::setEvaluationContext(
     const std::shared_ptr<ilqr::EvaluationContext> &context)
@@ -294,7 +422,7 @@ void PinocchioContactDynamics::evaluateImpl(ilqr::Input z,
     else
     {
         w.workspace->invalidate();
-        w.solve(v, z.tail(w.actuation.cols()));
+        w.solve(z);
         out = w.solution;
     }
 }
@@ -309,7 +437,7 @@ void PinocchioContactDynamics::tangentJacobian(ilqr::Input z,
         return;
     }
     w.workspace->invalidate();
-    w.solve(z.segment(w.model.nq, w.model.nv), z.tail(w.actuation.cols()));
+    w.solve(z);
     linearizeFromNominal(z, jac);
 }
 void PinocchioContactDynamics::valueAndTangentJacobian(ilqr::Input z,
@@ -346,13 +474,15 @@ void PinocchioContactDynamics::linearizeFromNominal(ilqr::Input z,
         const auto frame = w.frames[index];
         const auto &placement = w.model.frames[frame];
         const auto &rotation = w.data().oMf[frame].rotation();
+        // The generalized force is J^T D f.
+        const double m = w.active[force_offset];
         const Eigen::Vector3d local_force =
-            rotation.transpose() * force.segment<3>(force_offset);
+            m * rotation.transpose() * force.segment<3>(force_offset);
         Eigen::Vector3d local_torque = Eigen::Vector3d::Zero();
         if (w.contacts[index].dimension == 6)
         {
             local_torque =
-                rotation.transpose() * force.segment<3>(force_offset + 3);
+                m * rotation.transpose() * force.segment<3>(force_offset + 3);
         }
         external_forces[placement.parent] += placement.placement.act(
             pinocchio::Force(local_force, local_torque));
@@ -375,26 +505,55 @@ void PinocchioContactDynamics::linearizeFromNominal(ilqr::Input z,
     detail::symmetric(M);
     torque_q += correction;
     jac.setZero();
-    ilqr::Matrix rhs =
-        ilqr::Matrix::Zero(nv + w.nc, 2 * nv + w.actuation.cols());
+    const int ntau = w.torques(),
+              nm = w.options.activation ? static_cast<int>(w.contacts.size())
+                                        : 0;
+    const double kv = w.options.velocity_gain;
+    ilqr::Matrix rhs = ilqr::Matrix::Zero(nv + w.nc, 2 * nv + ntau + nm);
     rhs.topLeftCorner(nv, nv) = -torque_q;
     rhs.block(0, nv, nv, nv) = -torque_v;
-    rhs.topRightCorner(nv, w.actuation.cols()) = w.actuation;
+    rhs.block(0, 2 * nv, nv, ntau) = w.actuation;
     pinocchio::computeForwardKinematicsDerivatives(w.model, w.data(), w.q, v,
                                                    a);
     pinocchio::updateFramePlacements(w.model, w.data());
     int offset = 0;
+    ilqr::Matrix dq, dv, da, velocity_q, velocity_v;
     for (std::size_t i = 0; i < w.contacts.size(); ++i)
     {
-        ilqr::Matrix dq, dv, da;
-        detail::classicalDerivatives(w.model, w.data(), w.frames[i],
-                                     pinocchio::LOCAL_WORLD_ALIGNED, dq, dv, da,
-                                     true);
         const int n = w.contacts[i].dimension;
-        rhs.block(nv + offset, 0, n, nv) = -dq.topRows(n);
-        rhs.block(nv + offset, nv, n, nv) = -dv.topRows(n);
+        const double m = w.active[offset];
+        if (kv != 0. && m != 0.)
+        {
+            detail::frameVelocityDerivatives(w.model, w.data(), w.frames[i],
+                                             pinocchio::LOCAL_WORLD_ALIGNED,
+                                             velocity_q, velocity_v);
+        }
+        if (m != 0.)
+        {
+            detail::classicalDerivatives(w.model, w.data(), w.frames[i],
+                                         pinocchio::LOCAL_WORLD_ALIGNED, dq, dv,
+                                         da, true);
+            if (kv != 0.)
+            {
+                dq += kv * velocity_q;
+                dv += kv * velocity_v;
+            }
+            rhs.block(nv + offset, 0, n, nv) = -m * dq.topRows(n);
+            rhs.block(nv + offset, nv, n, nv) = -m * dv.topRows(n);
+        }
+        if (nm)
+        {
+            // Minus the derivative of the KKT residual with respect to m_i.
+            const auto f = force.segment(offset, n);
+            auto column = rhs.col(2 * nv + ntau + i);
+            column.head(nv).noalias() = w.J.middleRows(offset, n).transpose() * f;
+            column.segment(nv + offset, n) =
+                f - w.J.middleRows(offset, n) * a -
+                w.gamma.segment(offset, n) -
+                kv * w.contact_velocity.segment(offset, n);
+        }
         offset += n;
     }
-    jac = w.factor.solve(rhs);
+    jac = w.kktSolve(rhs);
 }
 } // namespace horizon::kinematics

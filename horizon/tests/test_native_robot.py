@@ -150,6 +150,29 @@ class NativeRobotTest(unittest.TestCase):
                         np.testing.assert_allclose(jacobian[:, section] @ tangent,
                                                    numerical, atol=2e-6, rtol=1e-6)
 
+    def test_spot_contact_activation_matches_symbolic_kkt(self):
+        try:
+            import casadi_kin_dyn  # noqa: F401
+        except ImportError:
+            self.skipTest("Requires casadi_kin_dyn")
+        from horizon.examples.native import spot_contact_motions as example
+        path = Path(__file__).resolve().parents[1] / "examples/urdf/spot.urdf"
+        native, symbolic = example.NativeModel(path), example.SymbolicModel(path)
+        rng = np.random.default_rng(3)
+        q = native.robot.integrate(example._initial_configuration(native), .1*rng.standard_normal(native.nv))
+        v, tau = rng.standard_normal(native.nv), rng.standard_normal(native.na)
+        for activation in (np.ones(4), np.zeros(4), np.array([1., 0., 1., 0.]), np.array([1., .3, 0., 1.])):
+            for gain in (0., 20.):
+                with self.subTest(activation=activation, gain=gain):
+                    a, f = native.contact_dynamics(q, v, tau, activation, gain)
+                    a_ref, f_ref = symbolic.contact_dynamics(q, v, tau, activation, gain)
+                    np.testing.assert_allclose(a, np.ravel(a_ref), atol=1e-8)
+                    np.testing.assert_allclose(f, np.ravel(f_ref), atol=1e-7)
+                    detached = np.repeat(activation == 0, 3)
+                    np.testing.assert_array_equal(f[detached], 0.)
+        with self.assertRaises(ValueError):
+            native.robot.contactDynamics(q, v, tau, example.CONTACTS, velocity_gain=-1.)
+
     def test_spot_inverse_dynamics_contact_jacobians(self):
         import pinocchio as pin
         path = Path(__file__).resolve().parents[1] / "examples/urdf/spot.urdf"

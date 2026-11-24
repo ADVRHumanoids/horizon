@@ -79,11 +79,33 @@ struct ContactSpec
     }
 };
 
-/** Forward input [q; v; tau], output [vdot; f]. Inverse input [q; v; vdot; f],
- * output generalized tau. Forward uses M vdot + h = S tau + J.transpose() f,
- * J vdot + gamma = 0. The contact set is fixed for the evaluator lifetime.
- * Requires independent contact rows; singular sets fail explicitly.
- * All derivatives are analytical implicit KKT derivatives.
+/** Forward-mode options.
+ *
+ * activation appends one input m_i per contact; the forward system becomes
+ * M vdot + h = S tau + J.transpose() D f, D (J vdot + gamma + kv J v) =
+ * (D - I) f, with D = diag(m). m_i = 1 is a rigid contact, m_i = 0 gives
+ * f_i = 0 and removes it from the dynamics, so one evaluator serves every
+ * contact phase. Intermediate values blend smoothly and are differentiated
+ * exactly.
+ *
+ * velocity_gain (kv >= 0) adds Baumgarte velocity stabilization: contact
+ * velocity decays at rate kv instead of being preserved. With explicit
+ * steps of length dt, kv = 1 / dt removes the contact velocity in one step,
+ * which also absorbs touchdown impacts.
+ */
+struct ContactDynamicsOptions
+{
+    bool activation = false;
+    double velocity_gain = 0.;
+};
+
+/** Forward input [q; v; tau] (plus [m] with activation), output [vdot; f].
+ * Inverse input [q; v; vdot; f], output generalized tau. Forward uses
+ * M vdot + h = S tau + J.transpose() f, J vdot + gamma = 0 (see
+ * ContactDynamicsOptions for activation and stabilization). The contact set
+ * is fixed for the evaluator lifetime. Requires independent active contact
+ * rows; singular sets fail explicitly. All derivatives are analytical
+ * implicit KKT derivatives.
  */
 class PinocchioContactDynamics final : public ilqr::TangentFunction
 {
@@ -93,7 +115,8 @@ class PinocchioContactDynamics final : public ilqr::TangentFunction
         std::shared_ptr<const PinocchioConfiguration> configuration,
         std::vector<ContactSpec> contacts, ilqr::Matrix actuation = {},
         bool inverse = false,
-        std::shared_ptr<PinocchioModelWorkspace> workspace = {});
+        std::shared_ptr<PinocchioModelWorkspace> workspace = {},
+        ContactDynamicsOptions options = {});
     ~PinocchioContactDynamics() override;
     const NativeDynamicsCounters &dynamicsCounters() const;
     std::unique_ptr<ilqr::Function> clone() const override;

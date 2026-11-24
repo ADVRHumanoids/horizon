@@ -23,6 +23,18 @@ the common solver options, and `--visualize` for browser playback in Viser:
 python -m horizon.examples.native.spot_motions --action leap --visualize
 ```
 
+`spot_contact_motions` plans the same actions with joint torques as controls:
+contact forces come out of rigid-contact forward dynamics, switched per node
+by a contact-schedule parameter, with Baumgarte velocity stabilization and an
+at-rest touchdown constraint. `--backend native` uses the native Pinocchio
+graph on the configuration manifold; `--backend symbolic` builds the same
+contact dynamics from casadi_kin_dyn on a Euclidean state:
+
+```sh
+python -m horizon.examples.native.spot_contact_motions --action jump_forward
+python -m horizon.examples.native.spot_contact_motions --action leap --backend symbolic
+```
+
 The same action interface is available through the Spot command and the action
 dispatcher:
 
