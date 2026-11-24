@@ -617,6 +617,22 @@ bool IterativeLQR::auglag_dual_converged() const
     return true;
 }
 
+void IterativeLQR::auglag_update_multipliers()
+{
+    for (int k = 0; k <= _N; ++k)
+    {
+        _auglag_cost[k]->update_lam(_xtrj.col(k),
+                                    _utrj.col(std::min(k, _N - 1)), k);
+        _lam_bound_x.col(k) =
+            _auglag_cost[k]->getStateMultiplier() * _cost[k].scale;
+        if (k < _N)
+        {
+            _lam_bound_u.col(k) =
+                _auglag_cost[k]->getInputMultiplier() * _cost[k].scale;
+        }
+    }
+}
+
 bool IterativeLQR::auglag_update()
 {
     if (!_enable_auglag || !auglag_inner_converged())
@@ -647,26 +663,22 @@ bool IterativeLQR::auglag_update()
 
     // Update duals with the penalty used to solve this subproblem. Increase
     // the next penalty only when primal feasibility is not improving enough.
-    for (int k = 0; auglag_success && k <= _N; ++k)
+    if (auglag_success)
     {
-        _auglag_cost[k]->update_lam(_xtrj.col(k),
-                                    _utrj.col(std::min(k, _N - 1)), k);
-        _lam_bound_x.col(k) =
-            _auglag_cost[k]->getStateMultiplier() * _cost[k].scale;
-        if (k < _N)
-        {
-            _lam_bound_u.col(k) =
-                _auglag_cost[k]->getInputMultiplier() * _cost[k].scale;
-        }
+        auglag_update_multipliers();
     }
     if (_auglag_adaptive)
     {
         if (auglag_success)
         {
+            // The schedule assumes a penalty > 1; with rho <= 1 it would
+            // not tighten, so a violation sitting at eta would count as a
+            // success forever and the penalty would never grow.
+            const double rho_eff = std::max(_rho, _rho_growth_factor);
             _auglag_eta = std::max(_constraint_violation_threshold,
-                                   _auglag_eta * std::pow(_rho, -0.9));
+                                   _auglag_eta * std::pow(rho_eff, -0.9));
             _auglag_omega =
-                std::max(_auglag_inner_tolerance, _auglag_omega / _rho);
+                std::max(_auglag_inner_tolerance, _auglag_omega / rho_eff);
         }
     }
     else if (_fp_res->bound_violation > _constraint_violation_threshold &&

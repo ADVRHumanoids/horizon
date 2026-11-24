@@ -118,7 +118,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _auglag_progress_ratio = value_or(opt, "ilqr.auglag_progress_ratio", 0.5);
     _auglag_inner_tolerance =
         value_or(opt, "ilqr.auglag_inner_tolerance", 1e-10);
-    _auglag_adaptive = value_or(opt, "ilqr.auglag_adaptive_tolerances", 0);
+    _auglag_adaptive = value_or(opt, "ilqr.auglag_adaptive_tolerances", 1);
     if (!std::isfinite(_rho) || _rho < 0 ||
         (_enable_auglag &&
          (_rho <= 0 || !std::isfinite(_rho_growth_factor) ||
@@ -1230,6 +1230,10 @@ bool IterativeLQR::solve(int max_iter)
                 if (_global_model->stationarity <= _stationarity_threshold &&
                     should_stop())
                 {
+                    if (_enable_auglag)
+                    {
+                        auglag_update_multipliers();
+                    }
                     _fp_res->accepted = true;
                     _fp_res->acceptance_reason = "stationary";
                     _fp_res->predicted_reduction = _fp_res->actual_reduction =
@@ -1274,6 +1278,10 @@ bool IterativeLQR::solve(int max_iter)
         // exit and report success
         if (should_stop())
         {
+            if (_enable_auglag)
+            {
+                auglag_update_multipliers();
+            }
             return true;
         }
     }
@@ -1937,7 +1945,16 @@ double IterativeLQR::BoundAuglagCostEntity::multiplierResidual(VecConstRef x,
                                                                VecConstRef u,
                                                                int k) const
 {
+    // Complementarity residual |c - P(c + lam / rho)|, in primal units so the
+    // test stays attainable as rho grows: on an active bound z - lam =
+    // rho * (v - ub), and a multiplier-relative measure would demand a
+    // primal accuracy of tol / rho. The solver reports z on exit, which
+    // satisfies the subproblem stationarity.
     double residual = 0, curvature;
+    if (_rho == 0)
+    {
+        return residual;
+    }
     auto check =
         [&](VecConstRef v, VecConstRef lb, VecConstRef ub, VecConstRef lam)
     {
@@ -1945,8 +1962,7 @@ double IterativeLQR::BoundAuglagCostEntity::multiplierResidual(VecConstRef x,
         {
             const double z =
                 boundProjection(v(j), lb(j), ub(j), lam(j), _rho, curvature);
-            residual = std::max(residual,
-                                std::abs(z - lam(j)) / (1 + std::abs(lam(j))));
+            residual = std::max(residual, std::abs(z - lam(j)) / _rho);
         }
     };
     check(x, _xlb, _xub, _xlam);

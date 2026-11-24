@@ -51,21 +51,35 @@ updates set `lambda = z`, so lower-bound multipliers are negative, upper-bound
 multipliers positive, and inactive multipliers can return to zero. Running
 penalties have the same `1/N` scaling as running costs.
 
-The solver updates multipliers after an inner subproblem becomes stationary,
-using its current penalty. It increases the next penalty only if the maximum
-bound violation fails to decrease by `ilqr.auglag_progress_ratio` (default
-`0.5`), with growth factor `ilqr.rho_growth_factor` (default `10`) and cap
-`ilqr.rho_max`. `ilqr.auglag_inner_tolerance` (default `1e-10`) controls the
-relative merit derivative for inner convergence; the control-increment and
+By default (`ilqr.auglag_adaptive_tolerances`, default `1`) the outer loop
+follows LANCELOT (Nocedal & Wright, Alg. 17.4): an inner subproblem is solved
+only to a feasibility tolerance `eta` and a relative stationarity tolerance
+`omega`, starting at `eta = rho^-0.1`, `omega = 1/rho`. If the bound violation
+is within `eta`, the multipliers are updated and both tolerances tightened
+(`eta *= rho^-0.9`, `omega /= rho`); otherwise the penalty grows by
+`ilqr.rho_growth_factor` (default `10`, capped at `ilqr.rho_max`), the
+multipliers are kept and the tolerances restart from the new penalty. Both
+are floored at the final tolerances. This avoids solving early subproblems to
+full accuracy and cuts the iteration count several-fold.
+
+With `ilqr.auglag_adaptive_tolerances = 0`, multipliers are updated after each
+inner subproblem becomes stationary, using its current penalty, and the next
+penalty grows only if the maximum bound violation fails to decrease by
+`ilqr.auglag_progress_ratio` (default `0.5`). `ilqr.auglag_inner_tolerance`
+(default `1e-10`) is the relative merit-derivative tolerance for inner
+convergence (the final `omega` in adaptive mode); the control-increment and
 equality/defect tolerances also apply. `solve(max_iter)` counts all inner
 iterations and returns false if that budget expires before convergence.
 
 `ForwardPassResult.bound_violation` reports the maximum component violation.
 Stopping with AL enabled requires bound feasibility and convergence of the
-projected multiplier update, as well as the usual stationarity and equality
-checks. Duals and the penalty warm-start across solves. Changing a bound clears
-its multiplier; passing identical bounds preserves it. Line-search filter
-entries reset when the AL objective changes.
+projected multiplier update, `max |P(lambda + rho c) - lambda| / rho` (primal
+units, so it stays attainable at large `rho`), as well as the usual
+stationarity and equality checks. On success the projected multipliers
+`P(lambda + rho c)` at the final iterate are stored and reported. Duals and
+the penalty warm-start across solves. Changing a bound clears its multiplier;
+passing identical bounds preserves it. Line-search filter entries reset when
+the AL objective changes.
 
 AL is disabled by default. When disabled, `rho_base` defaults to zero; explicitly
 setting a positive `rho_base` retains a quadratic bound penalty without dual
