@@ -118,6 +118,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _auglag_progress_ratio = value_or(opt, "ilqr.auglag_progress_ratio", 0.5);
     _auglag_inner_tolerance =
         value_or(opt, "ilqr.auglag_inner_tolerance", 1e-10);
+    _auglag_adaptive = value_or(opt, "ilqr.auglag_adaptive_tolerances", 0);
     if (!std::isfinite(_rho) || _rho < 0 ||
         (_enable_auglag &&
          (_rho <= 0 || !std::isfinite(_rho_growth_factor) ||
@@ -1172,6 +1173,7 @@ bool IterativeLQR::solve(int max_iter)
     _fp_res->bound_violation = compute_bound_penalty(_xtrj, _utrj);
 
     _auglag_previous_violation = std::numeric_limits<double>::infinity();
+    auglag_reset_tolerances();
     // clear filter
     _it_filt.clear();
 

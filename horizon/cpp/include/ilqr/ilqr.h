@@ -506,6 +506,12 @@ class IterativeLQR
     double _rho_max;
     double _auglag_progress_ratio;
     double _auglag_inner_tolerance;
+    // LANCELOT-style outer tolerances (Nocedal & Wright, Alg. 17.4): the
+    // subproblem feasibility (eta) and relative stationarity (omega) needed
+    // before a dual update, tightened as the outer iterations succeed.
+    bool _auglag_adaptive = false;
+    double _auglag_eta = 0, _auglag_omega = 0;
+    void auglag_reset_tolerances();
     double _auglag_previous_violation;
     double _hxx_reg;
     double _hxx_reg_base;

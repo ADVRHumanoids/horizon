@@ -578,12 +578,28 @@ void IterativeLQR::add_bound_constraint(int k)
     }
 }
 
+void IterativeLQR::auglag_reset_tolerances()
+{
+    // eta_0 = rho^-0.1, omega_0 = 1 / rho, floored at the final tolerances.
+    _auglag_eta = std::max(_constraint_violation_threshold,
+                           std::pow(_rho, -0.1));
+    _auglag_omega = std::max(_auglag_inner_tolerance, 1 / _rho);
+}
+
 bool IterativeLQR::auglag_inner_converged() const
 {
-    return _fp_res->constraint_violation <= _constraint_violation_threshold &&
-        _fp_res->defect_norm <= _defect_norm_threshold &&
+    const double constraint_tol = _auglag_adaptive
+        ? std::max(_constraint_violation_threshold, _auglag_eta)
+        : _constraint_violation_threshold;
+    const double defect_tol = _auglag_adaptive
+        ? std::max(_defect_norm_threshold, _auglag_eta)
+        : _defect_norm_threshold;
+    const double stationarity_tol =
+        _auglag_adaptive ? _auglag_omega : _auglag_inner_tolerance;
+    return _fp_res->constraint_violation <= constraint_tol &&
+        _fp_res->defect_norm <= defect_tol &&
         (std::abs(_fp_res->merit_der) <=
-             _auglag_inner_tolerance * (1 + std::abs(_fp_res->merit)) ||
+             stationarity_tol * (1 + std::abs(_fp_res->merit)) ||
          _fp_res->step_length <= _step_length_threshold * (1 + _utrj.norm()));
 }
 
@@ -618,9 +634,20 @@ bool IterativeLQR::auglag_update()
         std::cout << "[ilqr] performing auglag update\n";
     }
 
+    // LANCELOT outer step: bounds within eta update the duals and tighten
+    // both tolerances; otherwise raise the penalty, keep the duals and
+    // restart the tolerances from the new penalty.
+    const bool auglag_success =
+        !_auglag_adaptive || _fp_res->bound_violation <= _auglag_eta;
+    if (_auglag_adaptive && !auglag_success)
+    {
+        _rho = std::min(_rho_max, _rho * _rho_growth_factor);
+        auglag_reset_tolerances();
+    }
+
     // Update duals with the penalty used to solve this subproblem. Increase
     // the next penalty only when primal feasibility is not improving enough.
-    for (int k = 0; k <= _N; ++k)
+    for (int k = 0; auglag_success && k <= _N; ++k)
     {
         _auglag_cost[k]->update_lam(_xtrj.col(k),
                                     _utrj.col(std::min(k, _N - 1)), k);
@@ -632,9 +659,19 @@ bool IterativeLQR::auglag_update()
                 _auglag_cost[k]->getInputMultiplier() * _cost[k].scale;
         }
     }
-    if (_fp_res->bound_violation > _constraint_violation_threshold &&
-        _fp_res->bound_violation >
-            _auglag_progress_ratio * _auglag_previous_violation)
+    if (_auglag_adaptive)
+    {
+        if (auglag_success)
+        {
+            _auglag_eta = std::max(_constraint_violation_threshold,
+                                   _auglag_eta * std::pow(_rho, -0.9));
+            _auglag_omega =
+                std::max(_auglag_inner_tolerance, _auglag_omega / _rho);
+        }
+    }
+    else if (_fp_res->bound_violation > _constraint_violation_threshold &&
+             _fp_res->bound_violation >
+                 _auglag_progress_ratio * _auglag_previous_violation)
     {
         _rho = std::min(_rho_max, _rho * _rho_growth_factor);
     }
