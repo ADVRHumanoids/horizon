@@ -137,6 +137,10 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
         throw std::invalid_argument(
             "ilqr.globalization must be legacy, lm_merit, or filter_sqp");
     }
+    for (auto &dynamics : _dyn)
+    {
+        dynamics.defect_jacobian = _globalization != "legacy";
+    }
     _damping = value_or(opt, "ilqr.globalization_damping", 1e-3);
     _stationarity_threshold =
         value_or(opt, "ilqr.stationarity_threshold", 1e-6);
@@ -1736,6 +1740,10 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
         space->difference(xnext, prediction, gap);
         if (space->analyticalDefect(xnext, prediction, gap, d))
         {
+            if (defect_jacobian)
+            {
+                space->differenceJacobians(xnext, prediction, Dfrom, Dto);
+            }
             space->applyDefectTransport(xnext, prediction, gap, transport,
                                         localA, localB);
             return;

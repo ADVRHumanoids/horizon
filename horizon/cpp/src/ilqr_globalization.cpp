@@ -1,7 +1,10 @@
 #include "ilqr/ilqr_impl.h"
-#include <Eigen/SparseQR>
+#include <Eigen/SparseCholesky>
+#include <Eigen/SparseLU>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <memory>
 
 namespace
 {
@@ -9,7 +12,7 @@ using Vector = Eigen::VectorXd;
 using Matrix = Eigen::MatrixXd;
 using Sparse = Eigen::SparseMatrix<double>;
 using Triplet = Eigen::Triplet<double>;
-using QR = Eigen::SparseQR<Sparse, Eigen::COLAMDOrdering<int>>;
+using LDLT = Eigen::SimplicialLDLT<Sparse, Eigen::Lower, Eigen::AMDOrdering<int>>;
 void block(std::vector<Triplet> &entries, int row, int col, const Matrix &value,
            double scale = 1.)
 {
@@ -27,6 +30,99 @@ void block(std::vector<Triplet> &entries, int row, int col, const Matrix &value,
 double norm(const Vector &step, const Vector &scale)
 {
     return std::sqrt(step.dot(scale.cwiseProduct(step)));
+}
+// Solve [H J'; J 0] [x; y] = [a; b] with H symmetric positive definite.
+// Columns are scaled to unit H diagonal and rows of J to unit norm; under
+// LICQ the scaled matrix with a tiny -delta block is quasi-definite, so a
+// sparse LDL' exists for any ordering, and iterative refinement removes
+// delta. Far cheaper than a QR of the saddle matrix.
+bool solveSaddle(const Sparse &H, const Sparse &J, const Vector &a,
+                 const Vector &b, Vector &x, Vector *y = nullptr)
+{
+    const int n = H.rows(), m = J.rows();
+    Vector col = H.diagonal().cwiseAbs().cwiseMax(1e-300).cwiseSqrt()
+                     .cwiseInverse();
+    Sparse scaledJ = J * col.asDiagonal();
+    Vector row(m);
+    for (int i = 0; i < m; ++i)
+    {
+        row(i) = 1.;
+    }
+    Vector rownorm = Vector::Zero(m);
+    for (int k = 0; k < scaledJ.outerSize(); ++k)
+    {
+        for (Sparse::InnerIterator e(scaledJ, k); e; ++e)
+        {
+            rownorm(e.row()) += e.value() * e.value();
+        }
+    }
+    for (int i = 0; i < m; ++i)
+    {
+        row(i) = rownorm(i) > 0 ? 1. / std::sqrt(rownorm(i)) : 1.;
+    }
+    scaledJ = row.asDiagonal() * scaledJ;
+    Sparse scaledH = col.asDiagonal() * H * col.asDiagonal();
+    std::vector<Triplet> entries;
+    entries.reserve(scaledH.nonZeros() + scaledJ.nonZeros() + m);
+    for (int k = 0; k < scaledH.outerSize(); ++k)
+    {
+        for (Sparse::InnerIterator e(scaledH, k); e; ++e)
+        {
+            if (e.row() >= e.col())
+            {
+                entries.emplace_back(e.row(), e.col(), e.value());
+            }
+        }
+    }
+    for (int k = 0; k < scaledJ.outerSize(); ++k)
+    {
+        for (Sparse::InnerIterator e(scaledJ, k); e; ++e)
+        {
+            entries.emplace_back(n + e.row(), e.col(), e.value());
+        }
+    }
+    const int lower = entries.size();
+    for (int i = 0; i < lower; ++i)
+    {
+        if (entries[i].row() != entries[i].col())
+        {
+            entries.emplace_back(entries[i].col(), entries[i].row(),
+                                 entries[i].value());
+        }
+    }
+    Sparse K(n + m, n + m);
+    K.setFromTriplets(entries.begin(), entries.end());
+    K.makeCompressed();
+    Eigen::SparseLU<Sparse, Eigen::COLAMDOrdering<int>> ldlt;
+    ldlt.compute(K);
+    if (ldlt.info() != Eigen::Success)
+    {
+        return false;
+    }
+    Vector rhs(n + m);
+    rhs << col.cwiseProduct(a), row.cwiseProduct(b);
+    const Sparse &exact = K;
+    Vector solution = ldlt.solve(rhs);
+    for (int iteration = 0; iteration < 20 && solution.allFinite(); ++iteration)
+    {
+        const Vector residual = rhs - exact * solution;
+        if (residual.norm() <= 1e-13 * rhs.norm())
+        {
+            break;
+        }
+        solution += ldlt.solve(residual);
+    }
+    const double error = (rhs - exact * solution).norm();
+    if (!solution.allFinite() || error > 1e-9 * rhs.norm())
+    {
+        return false;
+    }
+    x = col.cwiseProduct(solution.head(n));
+    if (y)
+    {
+        *y = row.cwiseProduct(solution.tail(m));
+    }
+    return true;
 }
 } // namespace
 
@@ -123,25 +219,25 @@ void IterativeLQR::prepareGlobalization()
     // Project the undamped gradient onto the equality-constraint nullspace.
     // This check cannot be fooled by damping that makes a Newton step tiny.
     Sparse scaledJ = m.J * m.scale.cwiseSqrt().cwiseInverse().asDiagonal();
-    Sparse transpose = scaledJ.transpose();
-    QR qr;
+    Vector gradient = m.g.cwiseQuotient(m.scale.cwiseSqrt());
+    m.stationarity = std::numeric_limits<double>::infinity();
     if (m.violation <=
         10 * std::max(_constraint_violation_threshold, _defect_norm_threshold))
     {
-        qr.compute(transpose);
-    }
-    Vector gradient = m.g.cwiseQuotient(m.scale.cwiseSqrt());
-    m.stationarity = std::numeric_limits<double>::infinity();
-    if (m.violation <= 10 *
-                std::max(_constraint_violation_threshold,
-                         _defect_norm_threshold) &&
-        qr.info() == Eigen::Success)
-    {
-        Vector dual = qr.solve(gradient);
-        if (dual.allFinite())
+        // [I J'; J 0] [r; y] = [g; 0]: r is g projected on the nullspace.
+        Sparse identity(variables, variables);
+        identity.setIdentity();
+        Vector projected, dual;
+        if (solveSaddle(identity, scaledJ, gradient,
+                        Vector::Zero(scaledJ.rows()), projected, &dual))
         {
-            m.stationarity =
-                (gradient - transpose * dual).lpNorm<Eigen::Infinity>();
+            // Scale as IPOPT's s_d: with large multipliers the projected
+            // gradient cannot drop below roundoff times their magnitude.
+            const double s_max = 100.;
+            const double s_d = dual.size() == 0 ? 1.
+                : std::max(s_max, dual.lpNorm<1>() / dual.size()) / s_max;
+            m.stationarity = projected.lpNorm<Eigen::Infinity>() / s_d;
+            m.multiplier = dual.size() ? dual.lpNorm<Eigen::Infinity>() : 0.;
         }
     }
     _fp_res->stationarity = m.stationarity;
@@ -263,42 +359,23 @@ Eigen::VectorXd IterativeLQR::feasibilityStep(const GlobalizationModel &m,
         H = soft.transpose() * soft;
         rhs.head(n) = -soft.transpose() * residual.head(m.hard_begin);
     }
+    Sparse diagonal(n, n);
     std::vector<Triplet> entries;
-    for (int col = 0; col < H.outerSize(); ++col)
-    {
-        for (Sparse::InnerIterator e(H, col); e; ++e)
-        {
-            entries.emplace_back(e.row(), e.col(), e.value());
-        }
-    }
     for (int j = 0; j < n; ++j)
     {
         entries.emplace_back(j, j, (correction ? 1. : _damping) * m.scale(j));
     }
-    for (int col = 0; col < J.outerSize(); ++col)
-    {
-        for (Sparse::InnerIterator e(J, col); e; ++e)
-        {
-            entries.emplace_back(n + e.row(), e.col(), e.value());
-            entries.emplace_back(e.col(), n + e.row(), e.value());
-        }
-    }
-    rhs.tail(hard) = correction ? -residual : -residual.tail(hard).eval();
-    Sparse K(n + hard, n + hard);
-    K.setFromTriplets(entries.begin(), entries.end());
-    QR qr;
-    qr.compute(K);
-    if (qr.info() != Eigen::Success)
+    diagonal.setFromTriplets(entries.begin(), entries.end());
+    H += diagonal;
+    Vector solution;
+    if (!solveSaddle(H, J, rhs.head(n),
+                     correction ? Vector(-residual)
+                                : Vector(-residual.tail(hard)),
+                     solution))
     {
         return Vector();
     }
-    Vector solution = qr.solve(rhs);
-    if (!solution.allFinite() ||
-        (K * solution - rhs).norm() > 1e-6 * (1 + rhs.norm()))
-    {
-        return Vector();
-    }
-    return solution.head(n);
+    return solution;
 }
 
 bool IterativeLQR::globalizationStep()
@@ -315,6 +392,15 @@ bool IterativeLQR::globalizationStep()
     _global_mu *= .1;
     const double filter_roundoff =
         16 * std::numeric_limits<double>::epsilon() * (1 + std::abs(m.cost));
+    // Switching condition (Waechter and Biegler 2006): a step is judged by
+    // the objective only if its predicted decrease dominates the violation.
+    // Otherwise it is a feasibility step, even near feasibility, where a
+    // range-space step that removes the violation may increase the cost.
+    auto objectiveStep = [&](double slope, double alpha)
+    {
+        return m.violation <= 1e-4 && slope < 0 &&
+            alpha * std::pow(-slope, 2.3) > std::pow(m.violation, 1.1);
+    };
     auto filterAccept =
         [&](double cost, double violation, double slope, double alpha)
     {
@@ -338,13 +424,13 @@ bool IterativeLQR::globalizationStep()
                 return false;
             }
         }
-        if (m.violation <= 1e-4 && slope < 0)
+        if (objectiveStep(slope, alpha))
         {
             return cost <= m.cost + _line_search_accept_ratio * alpha * slope +
                 filter_roundoff;
         }
-        // At feasibility, zero violation alone never accepts an ascent step.
-        return m.violation > _constraint_violation_threshold ||
+        // Without violation to remove, never accept an ascent step.
+        return m.violation > filter_roundoff ||
             cost <= m.cost + filter_roundoff;
     };
     for (int retry = 0; retry < 20; ++retry)
@@ -381,6 +467,15 @@ bool IterativeLQR::globalizationStep()
         const double reduction = m.violation - linear_violation;
         auto [mu_f, mu_c] = compute_merit_weights(slope, result.defect_norm,
                                                   result.constraint_violation);
+        if (std::isfinite(m.multiplier))
+        {
+            // Near feasibility the exact penalty needs mu > |y|_inf for the
+            // least-squares KKT multipliers of the merit's own rows. The
+            // backward-pass costates are value-function gradients of the
+            // damped model and can exceed them by orders of magnitude,
+            // freezing the cost behind an oversized feasibility weight.
+            mu_f = mu_c = 2 * m.multiplier;
+        }
         _global_mu = std::max({_global_mu, mu_f, mu_c});
         if (reduction > 1e-14)
         {
@@ -413,9 +508,49 @@ bool IterativeLQR::globalizationStep()
             }
             Vector residual = globalizationResidual(result.xtrj, result.utrj);
             double violation = residual.lpNorm<1>();
-            bool accepted =
-                filter && filterAccept(result.cost, violation, slope, alpha);
-            if (filter && !accepted && alpha == 1. &&
+            // Models are those of the uncorrected step: a second-order
+            // correction only removes constraint curvature from the trial.
+            const double predicted_cost =
+                -m.g.dot(step) - .5 * step.dot(m.H * step);
+            const double predicted_violation =
+                m.violation - (m.residual + m.J * step).lpNorm<1>();
+            auto accept = [&](double cost, double trial_violation)
+            {
+                result.predicted_reduction =
+                    predicted_cost + _global_mu * predicted_violation;
+                result.actual_reduction =
+                    baseline - (cost + _global_mu * trial_violation);
+                result.model_agreement = result.predicted_reduction > roundoff
+                    ? result.actual_reduction / result.predicted_reduction
+                    : 0.;
+                if (filter)
+                {
+                    return filterAccept(cost, trial_violation, slope, alpha);
+                }
+                return result.predicted_reduction > 0 &&
+                    result.merit_der < 0 &&
+                    result.actual_reduction >=
+                        -_line_search_accept_ratio * alpha * result.merit_der -
+                            roundoff &&
+                    (result.model_agreement >= 1e-4 ||
+                     (std::abs(result.actual_reduction) <= roundoff &&
+                      result.predicted_reduction <= roundoff));
+            };
+            bool accepted = accept(result.cost, violation);
+            // Near feasibility a full step can be rejected only because of
+            // constraint curvature (Maratos effect); retry it corrected. An
+            // accepted full step whose violation is mostly curvature is
+            // corrected too: otherwise each step trades the cost decrease
+            // against new violation, model agreement stalls inside the
+            // damping dead band, and the iteration crawls. The corrected
+            // trial replaces it only if it reduces the merit more.
+            const bool curvature =
+                accepted && violation > 2 * linear_violation + 1e-14;
+            auto saved = curvature ? std::make_unique<ForwardPassResult>(result)
+                                   : nullptr;
+            const double saved_violation = violation;
+            const Vector saved_residual = residual;
+            if ((!accepted || curvature) && alpha == 1. &&
                 linear_violation <= std::max(1e-7, .1 * m.violation))
             {
                 Vector correction = feasibilityStep(m, residual, true);
@@ -430,8 +565,8 @@ bool IterativeLQR::globalizationStep()
                         residual =
                             globalizationResidual(result.xtrj, result.utrj);
                         violation = residual.lpNorm<1>();
-                        accepted =
-                            filterAccept(result.cost, violation, slope, alpha);
+                        accepted = accept(result.cost, violation) &&
+                            (!saved || result.actual_reduction >= saved->actual_reduction);
                         if (accepted)
                         {
                             step = corrected;
@@ -443,28 +578,13 @@ bool IterativeLQR::globalizationStep()
                         accepted = false;
                     }
                 }
-            }
-            const double predicted_cost =
-                -m.g.dot(step) - .5 * step.dot(m.H * step);
-            const double predicted_violation =
-                m.violation - (m.residual + m.J * step).lpNorm<1>();
-            result.predicted_reduction =
-                predicted_cost + _global_mu * predicted_violation;
-            result.actual_reduction =
-                baseline - (result.cost + _global_mu * violation);
-            result.model_agreement = result.predicted_reduction > roundoff
-                ? result.actual_reduction / result.predicted_reduction
-                : 0.;
-            if (!filter)
-            {
-                accepted = result.predicted_reduction > 0 &&
-                    result.merit_der < 0 &&
-                    result.actual_reduction >=
-                        -_line_search_accept_ratio * alpha * result.merit_der -
-                            roundoff &&
-                    (result.model_agreement >= 1e-4 ||
-                     (std::abs(result.actual_reduction) <= roundoff &&
-                      result.predicted_reduction <= roundoff));
+                if (saved && !result.used_correction)
+                {
+                    result = *saved;
+                    violation = saved_violation;
+                    residual = saved_residual;
+                    accepted = true;
+                }
             }
             result.merit = result.cost + _global_mu * violation;
             result.step_length = step.norm();
@@ -481,7 +601,7 @@ bool IterativeLQR::globalizationStep()
                 // A filter step is judged by the objective or feasibility
                 // model, never by a merit weight that did not govern its
                 // acceptance.
-                const bool objective_step = m.violation <= 1e-4 && slope < 0;
+                const bool objective_step = objectiveStep(slope, alpha);
                 result.predicted_reduction =
                     objective_step ? predicted_cost : predicted_violation;
                 result.actual_reduction = objective_step
@@ -510,7 +630,8 @@ bool IterativeLQR::globalizationStep()
             {
                 _damping = std::max(1e-12, _damping / 3.);
             }
-            if (filter)
+            // Only feasibility steps augment the filter.
+            if (filter && !objectiveStep(slope, alpha))
             {
                 _global_filter.erase(
                     std::remove_if(_global_filter.begin(), _global_filter.end(),
@@ -527,9 +648,13 @@ bool IterativeLQR::globalizationStep()
             _fp_res_history.push_back(result);
             return true;
         }
+        // Restoration is for incompatible linearizations. A direction whose
+        // linear model still reduces the violation was only too long: shrink
+        // it by damping, as for feasible iterates.
         if (filter &&
             m.violation > std::max(_constraint_violation_threshold,
-                                   _defect_norm_threshold))
+                                   _defect_norm_threshold) &&
+            (linear_violation > .9 * m.violation || _damping >= 1e12))
         {
             break;
         }
