@@ -359,6 +359,25 @@ bool IterativeLQR::line_search(int iter)
         return true;
     }
 
+    // Linearization residuals, needed by the second-order correction: the
+    // trial evaluations below overwrite the constraint values.
+    const bool soc = _soc_enabled && _enable_line_search && !_use_it_filter &&
+        !_enable_auglag && !_rti;
+    std::vector<Eigen::VectorXd> h_lin, d_lin;
+    if (soc)
+    {
+        h_lin.resize(_N + 1);
+        d_lin.resize(_N);
+        for (int i = 0; i <= _N; ++i)
+        {
+            h_lin[i] = _constraint[i].h();
+            if (i < _N)
+            {
+                d_lin[i] = _dyn[i].d;
+            }
+        }
+    }
+
     // run line search
     while (alpha >= alpha_min)
     {
@@ -430,6 +449,14 @@ bool IterativeLQR::line_search(int iter)
 
         // invoke user defined callback
         report_result(*_fp_res);
+
+        if (!_fp_res->accepted && soc && alpha == _step_length &&
+            second_order_correction(merit, merit_der, mu_f, mu_c, h_lin,
+                                    d_lin))
+        {
+            ++_fp_accepted;
+            break;
+        }
 
         if (_fp_res->accepted)
         {
@@ -534,4 +561,94 @@ bool IterativeLQR::should_stop()
     }
 
     return false;
+}
+
+bool IterativeLQR::second_order_correction(
+    double merit, double merit_der, double mu_f, double mu_c,
+    const std::vector<Eigen::VectorXd> &h_lin,
+    const std::vector<Eigen::VectorXd> &d_lin)
+{
+    TIC(second_order_correction);
+
+    // Trial residuals at z (+) p: the defects of the last compute_defect and
+    // the constraint values of the last compute_constr.
+    std::vector<Eigen::VectorXd> d_trial(_N), h_trial(_N + 1);
+    for (int i = 0; i < _N; ++i)
+    {
+        d_trial[i] = _tmp[i].defect;
+    }
+    for (int i = 0; i <= _N; ++i)
+    {
+        h_trial[i] = _constraint[i].h();
+    }
+
+    // Saved state, restored if the corrected step is rejected.
+    const Eigen::MatrixXd dx = _dx, du = _du, lam_x = _lam_x;
+    const auto lam_g = _lam_g;
+    const auto bp_res = _bp_res;
+    const auto value = _value;
+    const double bound_multiplier_max = _bound_multiplier_max;
+    const double hxx_reg = _hxx_reg;
+
+    // The LQ step satisfies J p = -c(z), so the corrected subproblem
+    // J p_soc + c(z + p) - J p = 0 has residual c(z) + c(z + p).
+    for (int i = 0; i < _N; ++i)
+    {
+        _dyn[i].d = d_lin[i] + d_trial[i];
+    }
+    for (int i = 0; i <= _N; ++i)
+    {
+        if (h_lin[i].size() == h_trial[i].size() && h_lin[i].size() > 0)
+        {
+            _constraint[i].setH(h_lin[i] + h_trial[i]);
+        }
+    }
+
+    bool accepted = false;
+    try
+    {
+        backward_pass();
+        if (_hxx_reg == hxx_reg)
+        {
+            forward_pass(_step_length);
+            _fp_res->used_correction = true;
+            _fp_res->merit = compute_merit_value(
+                mu_f, mu_c, _fp_res->cost, _fp_res->defect_norm,
+                _fp_res->constraint_violation);
+            accepted = _fp_res->merit <=
+                merit + _line_search_accept_ratio * _step_length * merit_der;
+            _fp_res->accepted = accepted;
+            report_result(*_fp_res);
+            _fp_res->used_correction = false;
+        }
+    }
+    catch (const ilqr::EvaluationError &)
+    {
+        accepted = false;
+    }
+
+    // The linearization residuals stay those of z.
+    for (int i = 0; i < _N; ++i)
+    {
+        _dyn[i].d = d_lin[i];
+    }
+    for (int i = 0; i <= _N; ++i)
+    {
+        _constraint[i].setH(h_lin[i]);
+    }
+
+    // Multipliers, gains and value function belong to the subproblem at z:
+    // they set the next merit weights and the stopping test.
+    _lam_x = lam_x;
+    _lam_g = lam_g;
+    _bp_res = bp_res;
+    _value = value;
+    _bound_multiplier_max = bound_multiplier_max;
+    _hxx_reg = hxx_reg;
+    if (!accepted)
+    {
+        _dx = dx;
+        _du = du;
+    }
+    return accepted;
 }

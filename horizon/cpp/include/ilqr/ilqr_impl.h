@@ -160,6 +160,12 @@ struct IterativeLQR::Constraint
     // constraint violation f(x, u)
     VecConstRef h() const;
 
+    // overwrite the linearized constraint value (second-order correction)
+    void setH(VecConstRef h)
+    {
+        _h = h;
+    }
+
     // size getter
     int size() const;
 

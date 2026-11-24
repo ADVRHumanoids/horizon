@@ -172,6 +172,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _it_filt.beta = value_or(opt, "ilqr.filter_beta", 0.99);
     _it_filt.gamma = value_or(opt, "ilqr.filter_gamma", 0.20);
     _use_it_filter = value_or(opt, "ilqr.use_filter", 0);
+    _soc_enabled = value_or(opt, "ilqr.second_order_correction", 0);
 
     auto decomp_type_str =
         value_or<std::string>(opt, "ilqr.constr_decomp_type", "qr");

@@ -435,6 +435,16 @@ class IterativeLQR
     bool forward_pass(double alpha);
 
     bool line_search(int iter);
+
+    // Second-order correction of a rejected full step (Nocedal & Wright,
+    // Sec. 18.3): re-solve the LQ subproblem with the residuals
+    // c(z) + c(z + p) and test z (+) p_soc against the same Armijo condition.
+    // On acceptance _fp_res holds the corrected trial and _dx/_du the
+    // corrected step; otherwise the step and multipliers are restored.
+    bool second_order_correction(double merit, double merit_der, double mu_f,
+                                 double mu_c,
+                                 const std::vector<Eigen::VectorXd> &h_lin,
+                                 const std::vector<Eigen::VectorXd> &d_lin);
     struct GlobalizationModel;
     void prepareGlobalization();
     bool globalizationStep();
@@ -548,6 +558,7 @@ class IterativeLQR
 
     IterateFilter _it_filt;
     bool _use_it_filter;
+    bool _soc_enabled = false;
 
     Eigen::MatrixXd _xtrj;
     Eigen::MatrixXd _utrj;
