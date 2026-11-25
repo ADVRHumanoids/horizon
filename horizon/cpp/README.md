@@ -126,6 +126,34 @@ when removing the infeasibility could make the step acceptable. It works with
 the augmented Lagrangian, but not with the iterate filter or RTI. Each attempt
 costs one extra backward and forward pass.
 
+## Merit weights
+
+The legacy line search uses the L1 merit
+`cost + mu_f |defects| + sum_i w_i |h_i|_1`. An exact penalty needs each
+weight above the dual norm of its node's multipliers, `|lambda_i|_inf`. By
+default (`ilqr.merit_weights = "global"`) every node gets twice the largest
+multiplier over the horizon, and the terminal node N times that. Curved
+equality constraints (e.g. fixed feet) make full steps infeasible to second
+order; with these oversized weights the line search then cuts the step, and
+the more so the longer the horizon.
+
+`"node"` weighs node `i` by `2 max(|lambda_i|_inf, 0.01 max_j |lambda_j|_inf)`
+instead; equality bounds keep the global weight. On
+[11_accelerated_collision.py](../examples/native/11_accelerated_collision.py)
+with six tool targets it needed 791 iterations in total at N=100 instead of
+1425 (one of which failed), and 772 instead of 852 at N=30; examples 01-10
+were unchanged or slightly faster. The unit circle path of
+`test_node_merit_weights_keep_full_steps_on_long_horizons` converges in about
+10 iterations at N=10..40, against 43..150 with global weights. It requires
+the legacy globalization. With global weights the second-order correction
+slowed these long-horizon solves down (2025 iterations at N=100, two
+failures); with node weights it is neutral to slightly helpful (784).
+Together with `ilqr.hxx_reg = 10` and the second-order correction, the six
+targets converged in 597, 660 and 711 iterations at N=30, 100 and 150,
+against 1068, 2025 and 2125 (six failures) with global weights, the
+correction and no regularization. A fixed `ilqr.huu_reg = 0.001/N` helped at
+N <= 100 but slowed some N >= 150 solves several times.
+
 ## C++ formatting and linting
 
 From the repository root, check all C++ sources and headers with clang-format

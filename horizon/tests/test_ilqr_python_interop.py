@@ -208,6 +208,38 @@ class HorizonPythonInterop(unittest.TestCase):
             self.assertLess(corrected_violation, 1e-4)
             np.testing.assert_allclose(solution, reference, atol=1e-4)
 
+    def test_node_merit_weights_keep_full_steps_on_long_horizons(self):
+        # A path on the unit circle, constrained at every node: the global
+        # merit weight (largest multiplier, times N on the terminal node)
+        # rejects steps that curve off the circle more and more as N grows.
+        def solve(weights, n=20, globalization="legacy"):
+            problem = Problem(n)
+            x = problem.createStateVariable("x", 2)
+            u = problem.createInputVariable("u", 2)
+            problem.setDynamics(u); problem.setDt(1./n)
+            problem.setInitialState([1., 0.]); x.setInitialGuess(np.tile([[1.], [0.]], (1, n + 1)))
+            problem.createConstraint("circle", cs.sumsqr(x) - 1, nodes=range(1, n + 1))
+            problem.createFinalCost("goal", 10*cs.sumsqr(x - [np.cos(2.5), np.sin(2.5)]))
+            problem.createIntermediateCost("effort", 1e-2*cs.sumsqr(u))
+            solver = Solver.make_solver("ilqr", problem, {
+                "ilqr.max_iter": 300, "ilqr.hxx_reg": 0., "ilqr.merit_weights": weights,
+                "ilqr.globalization": globalization})
+            iterations = []
+            solver.set_iteration_callback(lambda fp: iterations.append(fp.iter) or True)
+            self.assertTrue(solver.solve())
+            states = solver.getSolutionDict()["x"]
+            self.assertLess(np.abs(np.sum(states**2, axis=0) - 1).max(), 1e-5)
+            return max(iterations), states[:, -1]
+
+        global_iterations, reference = solve("global")
+        node_iterations, solution = solve("node")
+        np.testing.assert_allclose(solution, reference, atol=1e-4)
+        self.assertLessEqual(node_iterations, 20)
+        self.assertGreater(global_iterations, 3*node_iterations)
+        for weights, globalization in (("maximum", "legacy"), ("node", "lm_merit")):
+            with self.assertRaisesRegex(ValueError, "merit_weights"):
+                solve(weights, globalization=globalization)
+
     @unittest.skipUnless(URDF.is_file() and hasattr(pyilqr, "PinocchioModel"),
                          "Requires a Pinocchio-enabled extension and the Kyon URDF")
     def test_exact_residual_hessian_selection(self):

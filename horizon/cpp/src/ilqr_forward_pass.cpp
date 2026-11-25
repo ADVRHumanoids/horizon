@@ -36,7 +36,32 @@ double IterativeLQR::compute_merit_slope(double cost_slope, double mu_f,
     // available online
     // http://www.apmath.spbu.ru/cnsa/pdf/monograf/Numerical_Optimization2006.pdf
 
+    if (_merit_node_weights.size() == _N + 1)
+    {
+        // J p = -h, so the L1 term decreases at the rate of its value.
+        return cost_slope - mu_f * defect_norm -
+            node_constraint_penalty(_fp_res->constraint_values, mu_c,
+                                    constr_viol);
+    }
     return cost_slope - mu_f * defect_norm - mu_c * constr_viol;
+}
+
+double IterativeLQR::node_constraint_penalty(const Eigen::VectorXd &node_l1,
+                                             double mu_c,
+                                             double constr_viol) const
+{
+    // node_l1 holds |h_i|_1 from the compute_constr call that produced
+    // constr_viol. Stage norms enter constr_viol averaged over the horizon,
+    // the terminal norm unscaled; the multipliers belong to the unscaled
+    // h_i, so each node is weighed by its own multiplier norm. Equality
+    // bounds and other terms keep the global weight.
+    double nodes = 0, penalty = 0;
+    for (int i = 0; i <= _N; ++i)
+    {
+        nodes += node_l1[i] / (i < _N ? _N : 1);
+        penalty += _merit_node_weights[i] * node_l1[i];
+    }
+    return penalty + mu_c * std::max(0.0, constr_viol - nodes);
 }
 
 double IterativeLQR::compute_cost_slope()
@@ -72,6 +97,12 @@ double IterativeLQR::compute_merit_value(double mu_f, double mu_c, double cost,
     //   v) mu_c (constraint) is an estimate of the largest lag. mult.
     //      for the equality constraints
 
+    if (_merit_node_weights.size() == _N + 1)
+    {
+        return cost + mu_f * defect_norm +
+            node_constraint_penalty(_fp_res->constraint_values, mu_c,
+                                    constr_viol);
+    }
     return cost + mu_f * defect_norm + mu_c * constr_viol;
 }
 
@@ -108,6 +139,32 @@ IterativeLQR::compute_merit_weights(double cost_der, double defect_norm,
     // KKT multipliers correspond to the unscaled equality equations.
     double mu_f = _N * lam_x_max * merit_safety_factor;
     double mu_c = std::max(_N * lam_g_max * merit_safety_factor, 0.0);
+
+    // An exact L1 penalty needs weights above the dual norm of each node's
+    // multipliers, |lam_i|_inf. The horizon-wide maximum (times N on the
+    // terminal node, whose violation is not averaged) satisfies that, but
+    // is much larger than needed on most nodes and rejects good steps when
+    // curved constraints make the trial point infeasible to second order.
+    _merit_node_weights.resize(0);
+    if (_node_merit_weights)
+    {
+        double node_max = 0;
+        for (int i = 0; i <= _N; ++i)
+        {
+            if (_lam_g[i].size() > 0)
+            {
+                node_max = std::max(node_max, _lam_g[i].cwiseAbs().maxCoeff());
+            }
+        }
+        _merit_node_weights.setZero(_N + 1);
+        for (int i = 0; i <= _N; ++i)
+        {
+            const double own =
+                _lam_g[i].size() > 0 ? _lam_g[i].cwiseAbs().maxCoeff() : 0.0;
+            _merit_node_weights[i] =
+                merit_safety_factor * std::max(own, 0.01 * node_max);
+        }
+    }
 
     //    double g = defect_norm + mu_c/mu_f*constr_viol;
     //    double rho = 0.5;

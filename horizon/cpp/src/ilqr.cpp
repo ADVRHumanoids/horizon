@@ -179,6 +179,19 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _it_filt.gamma = value_or(opt, "ilqr.filter_gamma", 0.20);
     _use_it_filter = value_or(opt, "ilqr.use_filter", 0);
     _soc_enabled = value_or(opt, "ilqr.second_order_correction", 0);
+    const auto merit_weights =
+        value_or<std::string>(opt, "ilqr.merit_weights", "global");
+    if (merit_weights != "global" && merit_weights != "node")
+    {
+        throw std::invalid_argument(
+            "ilqr.merit_weights must be global or node");
+    }
+    _node_merit_weights = merit_weights == "node";
+    if (_node_merit_weights && _globalization != "legacy")
+    {
+        throw std::invalid_argument(
+            "ilqr.merit_weights = node requires the legacy globalization");
+    }
     if (auto it = opt.find("ilqr.exact_residual_hessian"); it != opt.end())
     {
         std::visit(

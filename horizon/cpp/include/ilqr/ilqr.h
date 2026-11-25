@@ -572,6 +572,15 @@ class IterativeLQR
     bool _use_it_filter;
     bool _soc_enabled = false;
 
+    // ilqr.merit_weights = "node": the L1 merit weighs each node's
+    // constraints by twice its own multiplier norm (floored at 1% of the
+    // largest), instead of the horizon-wide maximum ("global"). Filled by
+    // compute_merit_weights; empty for "global".
+    bool _node_merit_weights = false;
+    Eigen::VectorXd _merit_node_weights;
+    double node_constraint_penalty(const Eigen::VectorXd &node_l1,
+                                   double mu_c, double constr_viol) const;
+
     // ilqr.exact_residual_hessian: residuals whose Gauss-Newton blocks get
     // the dropped curvature sum_i r_i hess(r_i), with the resulting residual
     // Hessian projected onto the PSD cone. true selects every residual whose
