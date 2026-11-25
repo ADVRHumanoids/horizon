@@ -185,10 +185,22 @@ class PinocchioFramePositions final : public PinocchioFrameFunction
         std::vector<std::string> frames,
         std::shared_ptr<PinocchioModelWorkspace> workspace = {});
     std::unique_ptr<ilqr::Function> clone() const override;
+    /** True when every joint integrates by a local exponential or
+     * additively (revolute, prismatic, free-flyer, spherical, translation). */
+    bool hasHessian() const override
+    {
+        return _exact_hessian;
+    }
 
   private:
     void evaluateImpl(ilqr::Input q, ilqr::VectorOutput out) override;
     void tangentJacobian(ilqr::Input q, ilqr::MatrixOutput jac) override;
+    bool _exact_hessian;
+    /** Exact sum_i w_i d2 p_i / d delta2 for q (+) delta = integrate(q,
+     * delta), from the WORLD joint Jacobians. */
+    void tangentWeightedHessian(ilqr::Input q, ilqr::Input w,
+                                ilqr::MatrixOutput hess) override;
+    std::vector<Eigen::Vector3d> _omega, _point_jacobian;
 };
 
 /** World frame pose [xyz; quaternion xyzw]. */

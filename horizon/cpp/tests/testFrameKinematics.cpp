@@ -342,6 +342,46 @@ TEST(FrameKinematics, PositionsAndPoseMatchIndependentPinocchioAndDerivatives)
     EXPECT_LT((pose_jac - numericalTangent(pose, robot.q)).norm(), 2e-8);
 }
 
+TEST(FrameKinematics, PositionsWeightedTangentHessianMatchesFiniteDifferences)
+{
+    Robot robot;
+    PinocchioFramePositions positions(robot.model, robot.space,
+                                      {"contact", "tool"});
+    ASSERT_TRUE(positions.hasHessian());
+    const int nv = robot.model->nv;
+    const Vector w = Vector::LinSpaced(6, -.7, 1.1);
+    Matrix hess(nv, nv), numerical(nv, nv);
+    positions.weightedTangentHessian(robot.q, w, hess);
+    // second differences of w' p(integrate(q, delta))
+    const double h = 1e-4;
+    Vector delta(nv), y(robot.q.size()), value(6);
+    auto f = [&](int i, double si, int j, double sj)
+    {
+        delta.setZero();
+        if (i >= 0)
+            delta[i] += si * h;
+        if (j >= 0)
+            delta[j] += sj * h;
+        robot.space->integrate(robot.q, delta, y);
+        positions.evaluate(y, value);
+        return w.dot(value);
+    };
+    const double f0 = f(-1, 0, -1, 0);
+    for (int i = 0; i < nv; ++i)
+    {
+        numerical(i, i) = (f(i, 1, -1, 0) - 2 * f0 + f(i, -1, -1, 0)) / (h * h);
+        for (int j = 0; j < i; ++j)
+        {
+            numerical(i, j) = numerical(j, i) =
+                (f(i, 1, j, 1) - f(i, 1, j, -1) - f(i, -1, j, 1) +
+                 f(i, -1, j, -1)) /
+                (4 * h * h);
+        }
+    }
+    EXPECT_LT((hess - numerical).norm(), 1e-6 * (1 + numerical.norm()));
+    EXPECT_GT(hess.norm(), .1);
+}
+
 TEST(FrameKinematics, PoseErrorConfigurationAndTargetDerivativesZeroAndNearPi)
 {
     Robot robot;
@@ -446,6 +486,8 @@ TEST(FrameKinematics, CompositeAndPlanarTrialCoordinates)
     q.segment<4>(3) *= 1.2;
     q.segment<2>(model->joints[planar].idx_q() + 2) *= .8;
     q.segment<2>(model->joints[continuous].idx_q()) *= 1.1;
+    // composite/planar joints are not local exponentials per joint
+    EXPECT_FALSE(PinocchioFramePositions(model, space, {"tool"}).hasHessian());
     PinocchioFramePose pose(model, space, "tool");
     Matrix jac(7, model->nq), numerical(7, model->nq);
     pose.jacobian(q, jac);

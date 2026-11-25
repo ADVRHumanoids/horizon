@@ -221,7 +221,10 @@ ambient extension, so IPOPT trial points need not have exactly unit
 quaternions. Invalid zero/nonfinite quaternion inputs fail explicitly.
 
 The native functions expose first derivatives, suitable for Gauss–Newton
-objectives and constraints; they do not advertise exact Hessians. CasADi may
+objectives and constraints. `framePositions` also provides exact tangent
+Hessians when every joint is revolute, prismatic, free-flyer, spherical or
+translation (composite, planar and similar joints report none); the others do
+not advertise exact Hessians. CasADi may
 still differentiate **outer model algebra** such as weights, sums, or symbolic
 integration compositions. It does not differentiate robot graphs for the
 Jacobians listed above.

@@ -319,6 +319,18 @@ class StageTangentQuadratic
         valueAndStageQuadratic(input, space, controls, geometry.retraction(),
                                value, gradient, hessian);
     }
+    /** For vector outputs: sum_i weights[i] * Hessian(f_i) in stage tangent
+     * coordinates [dx; du], including retraction curvature. */
+    virtual bool hasWeightedStageHessian() const
+    {
+        return false;
+    }
+    virtual void weightedStageHessianLazy(Input, const StateSpace &, int,
+                                          const StageGeometry &, Input,
+                                          MatrixOutput)
+    {
+        throw std::logic_error("weighted stage Hessian unavailable");
+    }
     virtual ~StageTangentQuadratic() = default;
     virtual void valueAndStageQuadratic(Input input, const StateSpace &space,
                                         int control_size,

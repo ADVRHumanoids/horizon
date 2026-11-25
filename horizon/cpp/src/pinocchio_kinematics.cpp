@@ -736,8 +736,19 @@ PinocchioFramePositions::PinocchioFramePositions(
     : PinocchioFrameFunction(model, configuration,
                              checkedSpace(configuration, checkedModel(model)),
                              frames, static_cast<int>(3 * frames.size()),
-                             std::move(workspace))
+                             std::move(workspace)),
+      _exact_hessian(true)
 {
+    for (std::size_t i = 1; i < _model->joints.size(); ++i)
+    {
+        const std::string name = _model->joints[i].shortname();
+        const bool supported = name.rfind("JointModelR", 0) == 0 ||
+            name.rfind("JointModelP", 0) == 0 || name == "JointModelFreeFlyer" ||
+            name == "JointModelSpherical" || name == "JointModelTranslation";
+        // JointModelPlanar shares the "JointModelP" prefix
+        _exact_hessian = _exact_hessian && supported &&
+            name != "JointModelPlanar";
+    }
 }
 std::unique_ptr<ilqr::Function> PinocchioFramePositions::clone() const
 {
@@ -768,6 +779,65 @@ void PinocchioFramePositions::tangentJacobian(ilqr::Input q,
         for (int axis = 0; axis < 3; ++axis)
         {
             jac.row(axis * count + i) = _frame_jacobian.row(axis);
+        }
+    }
+}
+
+void PinocchioFramePositions::tangentWeightedHessian(ilqr::Input q,
+                                                     ilqr::Input w,
+                                                     ilqr::MatrixOutput hess)
+{
+    // For world joint Jacobian columns (v_a, w_a) supporting a point p, with
+    // point columns Jp_a = v_a + w_a x p, and a an ancestor of b:
+    //   d2p / d delta_a d delta_b = w_a x Jp_b.
+    // Within one joint the local exponential gives the symmetric part
+    //   (w_a x Jp_b + w_b x Jp_a) / 2.
+    prepare(q, true);
+    const auto &model = *_model;
+    const auto &data = _workspace->data();
+    hess.setZero();
+    const int count = _frames.size();
+    for (int i = 0; i < count; ++i)
+    {
+        const Eigen::Vector3d weight(w[i], w[count + i], w[2 * count + i]);
+        const auto joint = model.frames[_frames[i]].parent;
+        if (weight.isZero(0) || joint == 0)
+        {
+            continue;
+        }
+        const auto &rows =
+            data.supports_fromRow[model.joints[joint].idx_v() +
+                                  model.joints[joint].nv() - 1];
+        const auto &p = data.oMf[_frames[i]].translation();
+        const int n = rows.size();
+        _omega.resize(n);
+        _point_jacobian.resize(n);
+        for (int a = 0; a < n; ++a)
+        {
+            const auto column = data.J.col(rows[a]);
+            _omega[a] = column.tail<3>();
+            _point_jacobian[a] = column.head<3>() + _omega[a].cross(p);
+        }
+        // supporting rows run from the root, so a < b means a is in an
+        // ancestor of (or the same joint as) b
+        for (int b = 0; b < n; ++b)
+        {
+            const int jb = data.start_idx_v_fromRow[rows[b]];
+            for (int a = 0; a <= b; ++a)
+            {
+                const bool same = data.start_idx_v_fromRow[rows[a]] == jb;
+                const Eigen::Vector3d h = same
+                    ? Eigen::Vector3d(
+                          .5 * (_omega[a].cross(_point_jacobian[b]) +
+                                _omega[b].cross(_point_jacobian[a])))
+                    : Eigen::Vector3d(_omega[a].cross(_point_jacobian[b]));
+                const double value = weight.dot(h);
+                hess(rows[a], rows[b]) += value;
+                if (a != b)
+                {
+                    hess(rows[b], rows[a]) += value;
+                }
+            }
         }
     }
 }

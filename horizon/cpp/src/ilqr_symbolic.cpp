@@ -469,12 +469,41 @@ class GraphFunction final : public Function,
                                     VectorOutput value, VectorOutput gradient,
                                     MatrixOutput hessian) override
     {
+        if (outputSize() != 1)
+        {
+            throw std::invalid_argument("graph stage quadratic mismatch");
+        }
+        stageQuadratic(input, state, control_size, geometry,
+                       Vector::Ones(1), value, gradient, hessian);
+    }
+    bool hasWeightedStageHessian() const override
+    {
+        return _exact;
+    }
+    void weightedStageHessianLazy(Input input, const StateSpace &state,
+                                  int control_size,
+                                  const StageGeometry &geometry, Input weights,
+                                  MatrixOutput hessian) override
+    {
+        _weightedValue.resize(outputSize());
+        _weightedGradient.resize(state.tangentSize() + control_size);
+        stageQuadratic(input, state, control_size, geometry, weights,
+                       _weightedValue, _weightedGradient, hessian);
+    }
+    /** value, gradient and Hessian of weights' f in stage tangent
+     * coordinates; the reverse sweep is seeded with weights. */
+    void stageQuadratic(Input input, const StateSpace &state, int control_size,
+                        const StageGeometry &geometry, Input weights,
+                        VectorOutput value, VectorOutput gradient,
+                        MatrixOutput hessian)
+    {
         prepareStage(state, control_size);
         const int ns = state.stateSize(), nt = state.tangentSize();
         const int nd = nt + control_size;
-        if (!_exact || outputSize() != 1 || input.size() != inputSize() ||
+        if (!_exact || weights.size() != outputSize() ||
+            input.size() != inputSize() ||
             control_size < 0 || input.size() < ns + control_size ||
-            value.size() != 1 || gradient.size() != nd ||
+            value.size() != outputSize() || gradient.size() != nd ||
             hessian.rows() != nd || hessian.cols() != nd || !horizon::allFinite(input))
         {
             throw std::invalid_argument("graph stage quadratic mismatch");
@@ -544,9 +573,9 @@ class GraphFunction final : public Function,
                     .noalias() = w.jac * w.inputJac;
             }
         }
-        value = _values.tail(1);
+        value = _values.tail(outputSize());
         _adjoint.setZero(_values.size());
-        _adjoint.tail(1).setOnes();
+        _adjoint.tail(outputSize()) = weights;
         gradient.setZero();
         hessian.setZero();
         for (int i = int(_work.size()) - 1; i >= 0; --i)
@@ -1341,6 +1370,7 @@ class GraphFunction final : public Function,
     const StateSpace *_planState = nullptr;
     int _planControls = -1;
     bool _needsRetraction = true, _needsQuadraticRetraction = true;
+    Vector _weightedValue, _weightedGradient;
     bool _exact;
 };
 } // namespace

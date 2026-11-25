@@ -167,9 +167,12 @@ class HorizonPythonInterop(unittest.TestCase):
                 solver.save()
             functions = SymbolicFunctionManager()
             fk = functions.addNative("fk", positions)
+            pose = functions.addNative("pose", robot.framePose("dagana_1_base"))
             q = cs.MX.sym("q", robot.nq); v = cs.MX.sym("v", robot.nv)
+            # Frame positions provide exact Hessians; frame poses do not.
+            functions.addCost("exact_fk", [q, v], cs.sumsqr(fk(q)))
             with self.assertRaisesRegex(ValueError, "Hessians"):
-                functions.addCost("unsupported_exact_fk", [q, v], cs.sumsqr(fk(q)))
+                functions.addCost("unsupported_exact_pose", [q, v], cs.sumsqr(pose(q)))
 
     def test_ipopt_gauss_newton_curvature_and_native_threaded_maps(self):
         # Nonzero residual distinguishes GN from the exact squared-cost Hessian.
