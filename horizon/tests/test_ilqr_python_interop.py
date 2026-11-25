@@ -174,6 +174,40 @@ class HorizonPythonInterop(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Hessians"):
                 functions.addCost("unsupported_exact_pose", [q, v], cs.sumsqr(pose(q)))
 
+    def test_second_order_correction_keeps_iterates_feasible(self):
+        # Nocedal & Wright Ex. 15.4: the curved constraint rejects the full
+        # step; the corrected steps stay on the circle, also with the AL.
+        def solve(correction, auglag):
+            theta = .6
+            start = [np.cos(theta), np.sin(theta)]
+            problem = Problem(1)
+            x = problem.createStateVariable("x", 2)
+            u = problem.createInputVariable("u", 2)
+            problem.setDynamics(u); problem.setDt(1.)
+            problem.setInitialState(start); x.setInitialGuess(np.c_[start, start])
+            problem.createFinalConstraint("circle", cs.sumsqr(x) - 1)
+            problem.createFinalCost("f", 2*(cs.sumsqr(x) - 1) - x[0])
+            problem.createIntermediateCost("reg", 1e-3*cs.sumsqr(u))
+            solver = Solver.make_solver("ilqr", problem, {
+                "ilqr.max_iter": 200, "ilqr.merit_der_threshold": 1e-10, "ilqr.step_length_threshold": 1e-12,
+                "ilqr.hxx_reg": 0., "ilqr.enable_auglag": auglag, "ilqr.second_order_correction": correction})
+            log = []
+            solver.set_iteration_callback(lambda fp: log.append(
+                (fp.iter, fp.accepted, fp.used_correction, fp.constraint_violation)) or True)
+            self.assertTrue(solver.solve())
+            accepted = [entry for entry in log if entry[1] and entry[0] > 0]
+            return (solver.getSolutionDict()["x"][:, -1], sum(entry[2] for entry in accepted),
+                    max(entry[3] for entry in accepted))
+
+        reference, corrections, violation = solve(False, False)
+        self.assertEqual(corrections, 0)
+        self.assertGreater(violation, 1e-2)
+        for auglag in (False, True):
+            solution, corrections, corrected_violation = solve(True, auglag)
+            self.assertGreater(corrections, 10)
+            self.assertLess(corrected_violation, 1e-4)
+            np.testing.assert_allclose(solution, reference, atol=1e-4)
+
     @unittest.skipUnless(URDF.is_file() and hasattr(pyilqr, "PinocchioModel"),
                          "Requires a Pinocchio-enabled extension and the Kyon URDF")
     def test_exact_residual_hessian_selection(self):

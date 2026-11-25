@@ -113,6 +113,19 @@ The example
 selects its tool target: with Gauss–Newton the far target ends in
 self-collision, 7 cm short, at every `hxx_reg`.
 
+## Second-order correction
+
+Curved equality constraints can make the merit function reject a good full
+step (the Maratos effect): the step is tangent to the constraints, so the
+trial point violates them to second order. With
+`ilqr.second_order_correction` (default off; legacy line search) a rejected
+full step is re-solved once with the residuals `c(z) + c(z + p)` (Nocedal &
+Wright, Sec. 18.3) and the corrected step is tested against the same Armijo
+condition. It is tried only when the trial cost alone passes that test, i.e.
+when removing the infeasibility could make the step acceptable. It works with
+the augmented Lagrangian, but not with the iterate filter or RTI. Each attempt
+costs one extra backward and forward pass.
+
 ## C++ formatting and linting
 
 From the repository root, check all C++ sources and headers with clang-format

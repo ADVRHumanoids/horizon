@@ -361,8 +361,11 @@ bool IterativeLQR::line_search(int iter)
 
     // Linearization residuals, needed by the second-order correction: the
     // trial evaluations below overwrite the constraint values.
+    // Compatible with the augmented Lagrangian: the correction only changes
+    // constraint and defect residuals, and the AL multipliers and penalty
+    // are updated after acceptance.
     const bool soc = _soc_enabled && _enable_line_search && !_use_it_filter &&
-        !_enable_auglag && !_rti;
+        !_rti;
     std::vector<Eigen::VectorXd> h_lin, d_lin;
     if (soc)
     {
@@ -450,7 +453,13 @@ bool IterativeLQR::line_search(int iter)
         // invoke user defined callback
         report_result(*_fp_res);
 
-        if (!_fp_res->accepted && soc && alpha == _step_length &&
+        // The correction removes the trial infeasibility (to second order)
+        // at about the same cost, so it can only rescue the step if the
+        // trial cost alone passes the Armijo test.
+        const bool soc_useful =
+            _fp_res->cost <= merit + eta * alpha * merit_der + merit_roundoff;
+        if (!_fp_res->accepted && soc && soc_useful &&
+            alpha == _step_length &&
             second_order_correction(merit, merit_der, mu_f, mu_c, h_lin,
                                     d_lin))
         {

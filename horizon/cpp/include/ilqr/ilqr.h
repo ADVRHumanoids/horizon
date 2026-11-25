@@ -440,6 +440,8 @@ class IterativeLQR
     // Second-order correction of a rejected full step (Nocedal & Wright,
     // Sec. 18.3): re-solve the LQ subproblem with the residuals
     // c(z) + c(z + p) and test z (+) p_soc against the same Armijo condition.
+    // Tried only when the trial cost alone passes the Armijo test, i.e. when
+    // removing the infeasibility could make the step acceptable.
     // On acceptance _fp_res holds the corrected trial and _dx/_du the
     // corrected step; otherwise the step and multipliers are restored.
     bool second_order_correction(double merit, double merit_der, double mu_f,
