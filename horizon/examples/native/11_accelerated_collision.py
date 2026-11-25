@@ -44,7 +44,7 @@ def run(options):
 
     # Fix the first four frame positions and track the fifth, the tool.
     points = robot.framePositions(frames, q)
-    tool_target = initial[4] + [.4, .0, -0.5]
+    tool_target = initial[4] + [.4, .0, -0.9]
     target = problem.createParameter("tool_target", 3)
     target.assign(tool_target)
     problem.createConstraint("feet", cs.vertcat(*[points[:, i]-initial[i] for i in range(4)]),
@@ -56,7 +56,7 @@ def run(options):
 
     # Configure iLQR and its numerical tolerances.
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
-        "ilqr.enable_gn": True, "ilqr.merit_der_threshold": 1e-12, "ilqr.huu_reg": .001/n,
+        "ilqr.enable_gn": True, "ilqr.merit_der_threshold": 1e-7, "ilqr.huu_reg": .001/n,
         # The large tool displacement needs damping at the standing pose.
         # Reduce it as steps are accepted so final refinement stays fast.
         "ilqr.hxx_reg": 10.0 if options.globalization == "legacy" else 0.0,
@@ -65,7 +65,12 @@ def run(options):
         "ilqr.constr_decomp_type": "qr", "ilqr.constraint_violation_threshold": 1e-7,
         "ilqr.defect_norm_threshold": 1e-7,
         "ilqr.enable_auglag": True,
-        "ilqr.rho_base": 100.0})
+        "ilqr.rho_base": 100.0,
+        # The far tool target is a large, nonlinear residual on the early
+        # iterates: use its exact (PSD-projected) Hessian, not Gauss-Newton.
+        "ilqr.exact_residual_hessian": ["target"],
+        # Recover full steps that the curved foot constraints would reject.
+        "ilqr.second_order_correction": True})
     pairs = self_collision_pairs(geometry, disabled_pairs=policy)
 
     # This cost batches collision values and derivatives on the Kokkos backend.
@@ -77,6 +82,7 @@ def run(options):
     # Solve; iLQR prints iteration progress by default.
     configure_logging(solver, options)
     converged = solver.solve()
+    solver.print_timings()
 
     # Check tool tracking, foot drift and, when enabled, clearance.
     error, drift = motion_error(robot, frames, solver.getSolutionDict()["q"], initial, tool_target)
