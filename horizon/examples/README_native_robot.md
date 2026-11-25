@@ -61,7 +61,9 @@ graphs; once registered as Problem dynamics, costs or constraints, Problem
 retains the required native objects. SX robot expressions are unsupported.
 
 A Problem residual means its squared norm, summed over its active nodes, for
-both solvers. Native residual models use Gauss–Newton curvature. Native scalar
+both solvers. Native residual models use Gauss–Newton curvature, or with
+iLQR's `ilqr.exact_residual_hessian` their exact curvature (see the
+[C++ iLQR guide](../cpp/README.md#exact-residual-hessians)). Native scalar
 costs use IPOPT limited-memory Hessians; native iLQR costs must be residuals.
 iLQR supports equality function constraints and its state/control bound
 machinery. Use IPOPT for hard bounded force or collision function constraints.

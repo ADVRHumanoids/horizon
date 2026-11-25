@@ -174,6 +174,40 @@ class HorizonPythonInterop(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Hessians"):
                 functions.addCost("unsupported_exact_pose", [q, v], cs.sumsqr(pose(q)))
 
+    @unittest.skipUnless(URDF.is_file() and hasattr(pyilqr, "PinocchioModel"),
+                         "Requires a Pinocchio-enabled extension and the Kyon URDF")
+    def test_exact_residual_hessian_selection(self):
+        from horizon.robot import NativeRobot
+        from horizon.examples.native_pinocchio_support import initial_configuration
+        robot = NativeRobot(URDF)
+        q0 = initial_configuration(URDF, robot)
+
+        def solver(selection):
+            n = 6
+            problem = Problem(n, abstract_casadi_type=cs.MX)
+            q = problem.createStateVariable("q", robot.nq)
+            v = problem.createInputVariable("v", robot.nv)
+            problem.setDt(.1)
+            problem.setInitialState(q0)
+            q.setInitialGuess(q0)
+            problem.setDiscreteDynamics(robot.integrate(q, problem.getDt()*v))
+            problem.createIntermediateResidual("effort", .1*v)
+            tool = robot.framePositions(["dagana_1_base"], q0).ravel()
+            problem.createFinalResidual("target", robot.framePositions(["dagana_1_base"], q).reshape((3, 1))
+                                        - (tool + [.05, 0, -.05]).reshape((3, 1)))
+            # Frame poses provide no exact Hessian.
+            problem.createFinalResidual("pose", .1*(robot.fk("dagana_1_base", q)[:3] - tool.reshape((3, 1))))
+            return Solver.make_solver("ilqr", problem, {"ilqr.max_iter": 50, "ilqr.enable_gn": True,
+                                                        "ilqr.exact_residual_hessian": selection})
+
+        for selection in (["target"], True, "target"):
+            ilqr = solver(selection)
+            self.assertTrue(ilqr.solve(), selection)
+        with self.assertRaisesRegex(ValueError, "'pose' calls native functions without exact Hessians"):
+            solver(["pose"])
+        with self.assertRaisesRegex(ValueError, "not native residual costs"):
+            solver(["effort"])
+
     def test_ipopt_gauss_newton_curvature_and_native_threaded_maps(self):
         # Nonzero residual distinguishes GN from the exact squared-cost Hessian.
         for abstract in (cs.SX, cs.MX):

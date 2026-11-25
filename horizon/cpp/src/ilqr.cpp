@@ -4,6 +4,7 @@
 #include "ilqr/ilqr_impl.h"
 #include <cstdlib>
 #include <cxxabi.h>
+#include <sstream>
 
 thread_local utils::Timer::TocCallback on_timer_toc = [](const char *, double)
 {
@@ -178,6 +179,32 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _it_filt.gamma = value_or(opt, "ilqr.filter_gamma", 0.20);
     _use_it_filter = value_or(opt, "ilqr.use_filter", 0);
     _soc_enabled = value_or(opt, "ilqr.second_order_correction", 0);
+    if (auto it = opt.find("ilqr.exact_residual_hessian"); it != opt.end())
+    {
+        std::visit(
+            [this](const auto &value)
+            {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, std::string>)
+                {
+                    std::stringstream names(value);
+                    for (std::string name; std::getline(names, name, ',');)
+                    {
+                        name.erase(0, name.find_first_not_of(" \t"));
+                        name.erase(name.find_last_not_of(" \t") + 1);
+                        if (!name.empty())
+                        {
+                            _exact_residual_names.insert(name);
+                        }
+                    }
+                }
+                else
+                {
+                    _exact_residual_all = value != 0;
+                }
+            },
+            it->second);
+    }
 
     auto decomp_type_str =
         value_or<std::string>(opt, "ilqr.constr_decomp_type", "qr");
@@ -1147,6 +1174,18 @@ const IterativeLQR::ForwardPassResult &IterativeLQR::getIterationResult() const
 
 bool IterativeLQR::solve(int max_iter)
 {
+    for (const auto &name : _exact_residual_names)
+    {
+        const auto it = _cost_map.find(name);
+        const auto *managed = it == _cost_map.end()
+            ? nullptr
+            : dynamic_cast<const ManagedCostEntity *>(it->second.get());
+        if (!managed || !managed->residual)
+        {
+            throw std::invalid_argument("exact_residual_hessian: '" + name +
+                                        "' is not a native residual cost");
+        }
+    }
     // Thread-local callback prevents independent solvers overwriting each
     // other's profiling destination. Worker callbacks use the same mutex.
     on_timer_toc = [this](const char *name, double usec)

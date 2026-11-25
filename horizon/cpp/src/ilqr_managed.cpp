@@ -450,6 +450,22 @@ void IterativeLQR::setManagedCost(std::vector<int> indices,
     }
     auto c =
         std::make_shared<ManagedCostEntity>(spec, name, residual, _ns, _nu);
+    const bool named = _exact_residual_names.count(name) > 0;
+    if (residual && (_exact_residual_all || named))
+    {
+        const auto *quadratic =
+            dynamic_cast<const ilqr::StageTangentQuadratic *>(
+                spec.function.get());
+        c->exact_hessian = quadratic && quadratic->hasWeightedStageHessian();
+        if (named && !c->exact_hessian)
+        {
+            throw std::invalid_argument(
+                "exact_residual_hessian: residual '" + name +
+                "' has no exact Hessian (every native call must provide "
+                "one, and the function must be registered with Hessians)");
+        }
+        c->state_space = _space;
+    }
     auto compiled =
         managedLocal(spec, *_space,
                      residual ? ilqr::LocalDerivativeKind::Jacobian
@@ -657,9 +673,31 @@ bool IterativeLQR::ManagedCostEntity::quadratizeLocal(
     }
     const auto Jx = w.localJac.leftCols(geometry.tangentSize());
     const auto Ju = w.localJac.rightCols(u.size());
-    Q.noalias() += Jx.transpose() * Jx;
-    R.noalias() += Ju.transpose() * Ju;
-    P.noalias() += Ju.transpose() * Jx;
+    if (exact_hessian)
+    {
+        // Exact residual Hessian J'J + sum_i r_i hess(r_i), projected onto
+        // the PSD cone: the residual curvature can make it indefinite.
+        auto &quadratic =
+            dynamic_cast<ilqr::StageTangentQuadratic &>(*w.function);
+        const int nx = geometry.tangentSize(), nu = u.size();
+        w.localHess.resize(nx + nu, nx + nu);
+        quadratic.weightedStageHessianLazy(w.z, space ? *space : *state_space,
+                                           nu, geometry, w.value, w.localHess);
+        w.localHess.noalias() += w.localJac.transpose() * w.localJac;
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(w.localHess);
+        w.localHess.noalias() = eig.eigenvectors() *
+            eig.eigenvalues().cwiseMax(0.).asDiagonal() *
+            eig.eigenvectors().transpose();
+        Q += w.localHess.topLeftCorner(nx, nx);
+        R += w.localHess.bottomRightCorner(nu, nu);
+        P += w.localHess.bottomLeftCorner(nu, nx);
+    }
+    else
+    {
+        Q.noalias() += Jx.transpose() * Jx;
+        R.noalias() += Ju.transpose() * Ju;
+        P.noalias() += Ju.transpose() * Jx;
+    }
     q.noalias() += Jx.transpose() * w.value;
     r.noalias() += Ju.transpose() * w.value;
     _cost_eval = .5 * w.value.squaredNorm();

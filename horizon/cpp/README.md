@@ -87,6 +87,32 @@ updates or hard inequality feasibility guarantees. Enabling AL defaults it to
 `1.0` and requires a positive finite starting penalty. Invalid or NaN bounds,
 reversed bounds, and invalid penalty options throw `std::invalid_argument`.
 
+## Exact residual Hessians
+
+Gauss–Newton drops the residual curvature `sum_i r_i hess(r_i)`. That is
+harmless when residuals are small or nearly linear, but slows or derails a
+solve when a nonlinear residual is large on the iterates, e.g. a far
+end-effector target. `ilqr.exact_residual_hessian` restores it for selected
+native residuals; their Hessian `J'J + sum_i r_i hess(r_i)` is projected onto
+the PSD cone, since the curvature term can make it indefinite.
+
+```python
+"ilqr.exact_residual_hessian": ["target"]  # named residuals (list or "a,b")
+"ilqr.exact_residual_hessian": True        # every residual that supports it
+```
+
+A residual supports it when every native call in its graph provides a
+weighted Hessian (e.g. `framePositions`); with `True`, the others keep
+Gauss–Newton. A named residual without that support, or a name that is not a
+native residual cost, raises `ValueError` (C++: `std::invalid_argument`). In
+C++, register such residuals with `addExpression(..., true)` and pass the
+names as one comma-separated string option. The default is off.
+
+The example
+[11_accelerated_collision.py](../examples/native/11_accelerated_collision.py)
+selects its tool target: with Gauss–Newton the far target ends in
+self-collision, 7 cm short, at every `hxx_reg`.
+
 ## C++ formatting and linting
 
 From the repository root, check all C++ sources and headers with clang-format
@@ -158,7 +184,9 @@ call results are evaluated once per forward sweep. The compiled function owns
 its graph, so the manager can be destroyed after solver construction/setup.
 
 `addResidual` builds first derivatives only. `solver.setResidual` defines
-`0.5 * residual.squaredNorm()` with a tangent-space Gauss–Newton Hessian.
+`0.5 * residual.squaredNorm()` with a tangent-space Gauss–Newton Hessian; a
+residual registered with `addExpression(..., true)` can also use its exact
+Hessian (see [Exact residual Hessians](#exact-residual-hessians)).
 `addCost` builds exact second derivatives; every reachable native call must
 provide a weighted Hessian. `addExpression(..., false)` is suitable for dynamics
 and equality constraints, which need only first derivatives.
@@ -247,7 +275,8 @@ retracts increments through the supplied sum operation. Dynamics gaps use the
 supplied difference, and linearization transports derivatives between the
 predicted and next shooting states, including infeasible shooting trajectories.
 Exact cost Hessians include retraction curvature; residual Hessians use
-Gauss–Newton directly in tangent coordinates.
+Gauss–Newton directly in tangent coordinates unless exact residual Hessians
+are selected.
 
 Bounds refer to stored components. A fully fixed state uses the supplied
 difference and tangent-sized equality equations, avoiding redundant quaternion

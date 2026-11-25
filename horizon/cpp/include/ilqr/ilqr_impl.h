@@ -407,6 +407,10 @@ struct IterativeLQR::ManagedCostEntity : CostEntityBase
     std::shared_ptr<FunctionWorkspace> workspace;
     std::string name;
     bool residual;
+    // Residuals only: add sum_i r_i hess(r_i) and project the residual
+    // Hessian onto the PSD cone (requires a weighted stage Hessian).
+    bool exact_hessian = false;
+    std::shared_ptr<const ilqr::StateSpace> state_space;
     bool gaussNewton() const override
     {
         return residual;

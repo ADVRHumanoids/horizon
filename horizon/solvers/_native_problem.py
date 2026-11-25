@@ -61,6 +61,8 @@ class NativeCompilation:
         kwargs.update(function_manager=self.manager, dynamics="horizon_discrete_dynamics")
         kwargs.setdefault("state_space", getattr(problem, "_discrete_state_space", None) or self._state_space(pyilqr))
         options["ilqr.enable_gn"] = True
+        exact_all, exact_names = exact_residual_selection(options.get("ilqr.exact_residual_hessian", False))
+        residual_names = set()
         for fun in native_terms:
             name = fun.getName()
             is_constraint = name in problem.function_container.getCnstr()
@@ -70,10 +72,19 @@ class NativeCompilation:
                     raise ValueError("iLQR native scalar costs require exact Hessians; use residuals or IPOPT")
                 expression = np.sqrt(2)*self.scale*expression
                 self.has_cost = True
-            self._register(name, expression, cost=not is_constraint)
+                residual_names.add(name)
+            # Exact residual Hessians need Hessians of every native call.
+            supported = all(primitive.native.hasHessian() for _, _, primitive in _calls(expression))
+            if not is_constraint and name in exact_names and not supported:
+                raise ValueError(f"exact_residual_hessian: residual '{name}' calls native functions without exact Hessians")
+            exact = not is_constraint and supported and (exact_all or name in exact_names)
+            self._register(name, expression, cost=not is_constraint, exact=exact)
             self.terms.append((fun, is_constraint))
             if is_constraint:
                 self._targets(fun)
+        unknown = exact_names - residual_names
+        if unknown:
+            raise ValueError(f"exact_residual_hessian: {sorted(unknown)} are not native residual costs")
         problem._native_compile_active = True
 
     def _state_space(self, pyilqr):
@@ -91,7 +102,7 @@ class NativeCompilation:
             spaces.append(matches[0] if matches else pyilqr.EuclideanSpace(var.numel()))
         return spaces[0] if len(spaces) == 1 else pyilqr.ProductSpace(spaces)
 
-    def _register(self, name, expression, timestep=False, cost=False):
+    def _register(self, name, expression, timestep=False, cost=False, exact=False):
         expression = _expanded(expression)
         for argument, result, primitive in _calls(expression):
             key = hash(result)
@@ -109,7 +120,7 @@ class NativeCompilation:
             inputs.append(self.dt)
         if cost:
             inputs.append(self.scale)
-        self.manager.addExpression(name, inputs, replace(expression), exact_hessian=False)
+        self.manager.addExpression(name, inputs, replace(expression), exact_hessian=exact)
 
     @staticmethod
     def _targets(fun):
@@ -136,6 +147,18 @@ class NativeCompilation:
         for fun, constraint in self.terms:
             if constraint:
                 solver.ilqr.setConstraint(fun.getNodes(), self.manager, fun.getName(), self._targets(fun))
+
+
+def exact_residual_selection(value):
+    """ilqr.exact_residual_hessian -> (all residuals, set of names).
+
+    True selects every residual that supports exact Hessians; a list (or a
+    comma-separated string) names residuals, which must support them."""
+    if isinstance(value, str):
+        return False, {name.strip() for name in value.split(",") if name.strip()}
+    if isinstance(value, (list, tuple, set)):
+        return False, set(value)
+    return bool(value), set()
 
 
 def prepare(problem, backend, options, kwargs):

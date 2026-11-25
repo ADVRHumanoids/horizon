@@ -24,6 +24,10 @@ class SolverILQR(Solver):
         filtered_opts = None 
         if opts is not None:
             filtered_opts = {k: opts[k] for k in opts.keys() if k.startswith('ilqr.')}
+            # The native option dictionary carries residual names as one string.
+            names = filtered_opts.get('ilqr.exact_residual_hessian')
+            if isinstance(names, (list, tuple, set)):
+                filtered_opts['ilqr.exact_residual_hessian'] = ','.join(names)
 
         # init base class
         super().__init__(prb, filtered_opts)

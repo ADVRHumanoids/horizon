@@ -6,6 +6,7 @@
 #include <atomic>
 #include <casadi/casadi.hpp>
 #include <condition_variable>
+#include <set>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -568,6 +569,14 @@ class IterativeLQR
     IterateFilter _it_filt;
     bool _use_it_filter;
     bool _soc_enabled = false;
+
+    // ilqr.exact_residual_hessian: residuals whose Gauss-Newton blocks get
+    // the dropped curvature sum_i r_i hess(r_i), with the resulting residual
+    // Hessian projected onto the PSD cone. true selects every residual whose
+    // native function provides weighted Hessians; a comma-separated string
+    // names residuals, which must provide them.
+    bool _exact_residual_all = false;
+    std::set<std::string> _exact_residual_names;
 
     Eigen::MatrixXd _xtrj;
     Eigen::MatrixXd _utrj;
