@@ -49,6 +49,12 @@ if(HORIZON_ENABLE_AVX2)
     # layout of Eigen members shared with libraries built without it
     # (Pinocchio, casadi_kin_dyn). Keep the SSE alignment: same ABI, AVX code.
     add_compile_definitions(EIGEN_MAX_ALIGN_BYTES=16)
+    # With FMA available GCC fuses a*b + c wherever its code generation
+    # allows, so an unrelated edit can change rounding (and the path of
+    # sensitive solves). Keep our arithmetic as written: Eigen's vector
+    # kernels still use FMA through intrinsics, at no measurable cost.
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+                        "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler -ffp-contract=off>")
 endif()
 
 if(${HORIZON_PROFILING})
