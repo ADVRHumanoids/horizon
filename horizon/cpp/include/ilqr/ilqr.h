@@ -557,6 +557,7 @@ class IterativeLQR
     double _line_search_accept_ratio;
     double _alpha_min;
     double _collision_step_tau = 0, _collision_step_allowance = .005;
+    int _slope_check = 0; // debug: finite-difference check of the slopes
     double _svd_threshold;
     double _constraint_violation_threshold;
     double _defect_norm_threshold;

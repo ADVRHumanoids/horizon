@@ -163,6 +163,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _line_search_accept_ratio =
         value_or(opt, "ilqr.line_search_accept_ratio", 1e-4);
     _alpha_min = value_or(opt, "ilqr.alpha_min", 1e-3);
+    _slope_check = value_or(opt, "ilqr.slope_check", 0);
     _collision_step_tau = value_or(opt, "ilqr.collision_step_tau", 0.);
     _collision_step_allowance =
         value_or(opt, "ilqr.collision_step_allowance", .005);

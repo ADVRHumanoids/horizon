@@ -1,4 +1,6 @@
 #include "ilqr/ilqr_impl.h"
+#include <cstdio>
+#include <map>
 
 bool IterativeLQR::forward_pass(double alpha)
 {
@@ -392,6 +394,111 @@ bool IterativeLQR::line_search(int iter)
 
     _fp_res->f_der = cost_der;
     _fp_res->merit_der = merit_der;
+    // Debug: compare the analytic cost and merit slopes with forward
+    // differences along the search direction (overwrites the trial buffers,
+    // which every trial below recomputes).
+    if (_slope_check)
+    {
+        const double cost0 = _fp_res->cost,
+                     defect0 = _fp_res->defect_norm,
+                     constr0 = _fp_res->constraint_violation,
+                     bound0 = _fp_res->bound_violation;
+        const Eigen::VectorXd values0 = _fp_res->constraint_values;
+        std::cout << "[slope] iter " << iter << " cost_der " << cost_der
+                  << " merit_der " << merit_der;
+        for (double h : {1e-4, 1e-6})
+        {
+            forward_pass(h);
+            const double m = compute_merit_value(
+                mu_f, mu_c, _fp_res->cost, _fp_res->defect_norm,
+                _fp_res->constraint_violation);
+            std::cout << " | h=" << h << " cost_fd " << (_fp_res->cost - cost0) / h
+                      << " merit_fd " << (m - merit) / h;
+        }
+        std::cout << "\n";
+        // Profile: every K >= 2 iterations, each term's departure from its
+        // linear prediction along the step, f(a) - f(0) - a f'(0), with
+        // f'(0) by a forward difference at 1e-6. Costs and constraint L1
+        // norms carry the solver's node weights (1/N running, 1 final).
+        if (_slope_check >= 2 && iter % _slope_check == 0)
+        {
+            const std::vector<double> alphas = {0., 1e-6, 1. / 64, 1. / 16,
+                                                1. / 4, 1.};
+            std::vector<std::map<std::string, double>> rows;
+            for (double a : alphas)
+            {
+                forward_pass(a);
+                std::map<std::string, double> row;
+                for (const auto &item : _cost_values)
+                {
+                    double v = 0;
+                    for (int k = 0; k <= _N; ++k)
+                    {
+                        if (std::isfinite(item.second(k)))
+                        {
+                            v += item.second(k) / (k < _N ? _N : 1);
+                        }
+                    }
+                    row["cost:" + item.first] = v;
+                }
+                double al = 0;
+                for (int k = 0; k <= _N; ++k)
+                {
+                    al += _auglag_cost[k]->getCostEvaluated() /
+                        (k < _N ? _N : 1);
+                }
+                row["cost:bounds"] = al;
+                row["cost:TOTAL"] = _fp_res->cost;
+                for (const auto &item : _constr_values)
+                {
+                    double v = 0;
+                    for (int k = 0; k <= _N; ++k)
+                    {
+                        const double n = item.second.col(k).lpNorm<1>();
+                        if (std::isfinite(n))
+                        {
+                            v += n / (k < _N ? _N : 1);
+                        }
+                    }
+                    row["constr:" + item.first] = v;
+                }
+                row["constr:TOTAL"] = _fp_res->constraint_violation;
+                row["defect:TOTAL"] = _fp_res->defect_norm;
+                row["MERIT"] = compute_merit_value(
+                    mu_f, mu_c, _fp_res->cost, _fp_res->defect_norm,
+                    _fp_res->constraint_violation);
+                rows.push_back(row);
+            }
+            std::cout << "[profile] iter " << iter << " merit_der " << merit_der
+                      << " mu_c " << mu_c << " mu_f " << mu_f
+                      << "  value(0), slope, then f(a)-f(0)-a*slope at a =";
+            for (std::size_t j = 2; j < alphas.size(); ++j)
+            {
+                std::cout << " " << alphas[j];
+            }
+            std::cout << "\n";
+            for (const auto &entry : rows[0])
+            {
+                const std::string &name = entry.first;
+                const double f0 = entry.second,
+                             slope = (rows[1][name] - f0) / alphas[1];
+                std::printf("[profile]   %-28s %12.5g %12.5g |", name.c_str(),
+                            f0, slope);
+                for (std::size_t j = 2; j < alphas.size(); ++j)
+                {
+                    std::printf(" %11.4g",
+                                rows[j][name] - f0 - alphas[j] * slope);
+                }
+                std::printf("\n");
+            }
+            std::fflush(stdout);
+        }
+        _fp_res->cost = cost0;
+        _fp_res->defect_norm = defect0;
+        _fp_res->constraint_violation = constr0;
+        _fp_res->bound_violation = bound0;
+        _fp_res->constraint_values = values0;
+    }
     _fp_res->auglag_eta = _auglag_eta;
     _fp_res->auglag_omega = _auglag_omega;
     _fp_res->auglag_inner = _enable_auglag && auglag_inner_converged();
