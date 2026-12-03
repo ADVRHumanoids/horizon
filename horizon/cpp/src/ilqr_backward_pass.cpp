@@ -902,9 +902,9 @@ IterativeLQR::FeasibleConstraint IterativeLQR::handle_constraints(int i)
     }
 
     // decompose constraint into a feasible and infeasible components
-    Eigen::MatrixXd Ctmp = _constraint_to_go->C();
-    Eigen::MatrixXd Dtmp = _constraint_to_go->D();
-    Eigen::VectorXd htmp = _constraint_to_go->h();
+    auto &Ctmp = tmp.Ctg, &Dtmp = tmp.Dtg;
+    auto &htmp = tmp.htg;
+    _constraint_to_go->copyTo(Ctmp, Dtmp, htmp);
     TOC(constraint_prepare_inner);
     THROW_NAN(Ctmp);
     THROW_NAN(Dtmp);
@@ -917,35 +917,42 @@ IterativeLQR::FeasibleConstraint IterativeLQR::handle_constraints(int i)
     // it is rather common for D to contain exact zero rows,
     // we can directly consider them as unsatisfied constr
     _constraint_to_go->clear();
-    Eigen::MatrixXd C(Ctmp.rows(), Ctmp.cols());
-    Eigen::MatrixXd D(Dtmp.rows(), Dtmp.cols());
-    Eigen::VectorXd h(htmp.size());
+    const int nc_total = nc;
 
-    // Keep the row selectors so duals can be returned in the original basis.
-    Eigen::MatrixXd selector = Eigen::MatrixXd::Zero(nc, nc);
-    int pruned_idx = 0;
-    for (int j = 0; j < h.size(); j++)
+    // Keep the original row indices so duals can be returned in the
+    // original basis.
+    auto &kept = tmp.kept_rows;
+    kept.clear();
+    for (int j = 0; j < nc_total; j++)
     {
-        double Dnorm = Dtmp.row(j).lpNorm<Eigen::Infinity>();
-        if (Dnorm == 0)
+        if (Dtmp.row(j).lpNorm<Eigen::Infinity>() != 0)
         {
-            const int row = res.propagated_map.rows();
-            res.propagated_map.conservativeResize(row + 1, Eigen::NoChange);
-            res.propagated_map.row(row).setZero();
-            res.propagated_map(row, j) = 1;
-            _constraint_to_go->add(Ctmp.row(j), htmp.row(j));
+            kept.push_back(j);
         }
-        else
+    }
+    res.propagated_map.setZero(nc_total - int(kept.size()), nc_total);
+    auto &C = tmp.Cp, &D = tmp.Dp;
+    auto &h = tmp.hp;
+    C.resize(kept.size(), Ctmp.cols());
+    D.resize(kept.size(), Dtmp.cols());
+    h.resize(kept.size());
+    for (int j = 0, pruned_idx = 0, row = 0; j < nc_total; j++)
+    {
+        if (pruned_idx < int(kept.size()) && kept[pruned_idx] == j)
         {
-            selector(pruned_idx, j) = 1;
             D.row(pruned_idx) = Dtmp.row(j);
             C.row(pruned_idx) = Ctmp.row(j);
             h(pruned_idx) = htmp(j);
             pruned_idx++;
         }
+        else
+        {
+            res.propagated_map(row++, j) = 1;
+            _constraint_to_go->add(Ctmp.row(j), htmp.row(j));
+        }
     }
 
-    nc = pruned_idx;
+    nc = kept.size();
     res.nc = nc;
 
     if (_log)
@@ -962,10 +969,6 @@ IterativeLQR::FeasibleConstraint IterativeLQR::handle_constraints(int i)
         tmp.hinf.setZero(0);
         return FeasibleConstraint{Cf, Df, hf};
     }
-
-    C.conservativeResize(nc, C.cols());
-    D.conservativeResize(nc, D.cols());
-    h.conservativeResize(nc);
 
     // cod of D
     TIC(constraint_decomp_inner);
@@ -1023,8 +1026,14 @@ IterativeLQR::FeasibleConstraint IterativeLQR::handle_constraints(int i)
     MatConstRef codQ2 = tmp.codQ.rightCols(nc - rank);
     TOC(constraint_decomp_inner);
 
-    res.feasible_map = codQ1.transpose() * selector.topRows(nc);
-    res.infeasible_map = codQ2.transpose() * selector.topRows(nc);
+    // codQ^T times the row selector: scatter its columns
+    res.feasible_map.setZero(rank, nc_total);
+    res.infeasible_map.setZero(nc - rank, nc_total);
+    for (int j = 0; j < nc; ++j)
+    {
+        res.feasible_map.col(kept[j]) = codQ1.row(j).transpose();
+        res.infeasible_map.col(kept[j]) = codQ2.row(j).transpose();
+    }
 
     // feasible part
     TIC(constraint_upd_to_go_inner);
@@ -1033,9 +1042,9 @@ IterativeLQR::FeasibleConstraint IterativeLQR::handle_constraints(int i)
     hf.noalias() = codQ1.transpose() * h;
 
     // infeasible part
-    tmp.Dinf = codQ2.transpose() * D;
-    tmp.Cinf = codQ2.transpose() * C;
-    tmp.hinf = codQ2.transpose() * h;
+    tmp.Dinf.noalias() = codQ2.transpose() * D;
+    tmp.Cinf.noalias() = codQ2.transpose() * C;
+    tmp.hinf.noalias() = codQ2.transpose() * h;
 
     //    std::cout << "Cfeas = \n" << Cf.format(3) << "\n";
     //    std::cout << "Dfeas = \n" << Df.format(3) << "\n";

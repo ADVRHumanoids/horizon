@@ -2591,6 +2591,15 @@ void IterativeLQR::ConstraintToGo::clear()
     _dim = 0;
 }
 
+void IterativeLQR::ConstraintToGo::copyTo(Eigen::MatrixXd &C,
+                                          Eigen::MatrixXd &D,
+                                          Eigen::VectorXd &h) const
+{
+    C = _C.topRows(_dim);
+    D = _D.topRows(_dim);
+    h = _h.head(_dim);
+}
+
 int IterativeLQR::ConstraintToGo::dim() const
 {
     return _dim;

@@ -492,6 +492,12 @@ struct IterativeLQR::Temporaries
     bool sparse_A = false, sparse_B = false;
     Eigen::MatrixXd S_B;
 
+    // constraint handling: the constraint to go (copied, as the handler
+    // refills it), its rows with input dependence, and their indices
+    Eigen::MatrixXd Ctg, Dtg, Cp, Dp;
+    Eigen::VectorXd htg, hp;
+    std::vector<int> kept_rows;
+
     // feasible constraint
     Eigen::MatrixXd Cf, Df;
     Eigen::VectorXd hf;
@@ -570,6 +576,10 @@ struct IterativeLQR::ConstraintToGo
     MatConstRef D() const;
 
     VecConstRef h() const;
+
+    // Copy C, D, h without the column-major temporaries of C() and D()
+    void copyTo(Eigen::MatrixXd &C, Eigen::MatrixXd &D,
+                Eigen::VectorXd &h) const;
 
   private:
     Eigen::Matrix<double, -1, -1, Eigen::RowMajor> _C;
