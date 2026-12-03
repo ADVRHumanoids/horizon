@@ -197,9 +197,34 @@ void IterativeLQR::add_constraint_gn(int k, Eigen::MatrixXd &Hxx,
     }
 }
 
+void IterativeLQR::prepare_sparse_dynamics(int i)
+{
+    auto &tmp = _tmp[i];
+    tmp.sparse_A = tmp.sparse_B = false;
+    if (!_sparse_dynamics)
+    {
+        return;
+    }
+    // Sparse products pay off below ~25% density; denser stays dense.
+    auto view = [](const auto &M, Eigen::SparseMatrix<double> &S)
+    {
+        const Eigen::Index nonzeros = (M.array() != 0.0).count();
+        if (M.size() == 0 || 4 * nonzeros > M.size())
+        {
+            return false;
+        }
+        S = M.sparseView(1.0, 0.0); // drop exact zeros only
+        return true;
+    };
+    tmp.sparse_A = view(_dyn[i].A(), tmp.A_sparse);
+    tmp.sparse_B = view(_dyn[i].B(), tmp.B_sparse);
+}
+
 void IterativeLQR::backward_pass_iter(int i)
 {
     TIC(backward_pass_inner);
+
+    prepare_sparse_dynamics(i);
 
     // constraint handling
     // this will filter out any constraint that can't be
@@ -241,10 +266,21 @@ void IterativeLQR::backward_pass_iter(int i)
     // components of next node's value function
     TIC(form_value_fn_inner);
     tmp.s_plus_S_d.noalias() = snext + Snext * d;
-    tmp.S_A.noalias() = Snext * A;
-
-    tmp.hx.noalias() = q + A.transpose() * tmp.s_plus_S_d;
-    tmp.Hxx.noalias() = Q + A.transpose() * tmp.S_A;
+    if (tmp.sparse_A)
+    {
+        const auto &As = tmp.A_sparse;
+        tmp.S_A.noalias() = Snext * As;
+        tmp.hx = q;
+        tmp.hx.noalias() += As.transpose() * tmp.s_plus_S_d;
+        tmp.Hxx = Q;
+        tmp.Hxx.noalias() += As.transpose() * tmp.S_A;
+    }
+    else
+    {
+        tmp.S_A.noalias() = Snext * A;
+        tmp.hx.noalias() = q + A.transpose() * tmp.s_plus_S_d;
+        tmp.Hxx.noalias() = Q + A.transpose() * tmp.S_A;
+    }
     tmp.Hxx.diagonal().array() += _hxx_reg;
     if (_globalization != "legacy")
     {
@@ -252,9 +288,23 @@ void IterativeLQR::backward_pass_iter(int i)
     }
 
     // remaining components of next node's value function
-    tmp.hu.noalias() = r + B.transpose() * tmp.s_plus_S_d;
-    tmp.Huu.noalias() = R + B.transpose() * Snext * B;
-    tmp.Hux.noalias() = P + B.transpose() * tmp.S_A;
+    if (tmp.sparse_B)
+    {
+        const auto &Bs = tmp.B_sparse;
+        tmp.hu = r;
+        tmp.hu.noalias() += Bs.transpose() * tmp.s_plus_S_d;
+        tmp.S_B.noalias() = Snext * Bs;
+        tmp.Huu = R;
+        tmp.Huu.noalias() += Bs.transpose() * tmp.S_B;
+        tmp.Hux = P;
+        tmp.Hux.noalias() += Bs.transpose() * tmp.S_A;
+    }
+    else
+    {
+        tmp.hu.noalias() = r + B.transpose() * tmp.s_plus_S_d;
+        tmp.Huu.noalias() = R + B.transpose() * Snext * B;
+        tmp.Hux.noalias() = P + B.transpose() * tmp.S_A;
+    }
     tmp.Huu.diagonal().array() += _huu_reg;
     if (_globalization != "legacy")
     {
@@ -820,7 +870,9 @@ IterativeLQR::FeasibleConstraint IterativeLQR::handle_constraints(int i)
     TIC(constraint_prepare_inner);
     // back-propagate constraint to go from next step to current step
     res.next_constraint_C = _constraint_to_go->C();
-    _constraint_to_go->propagate_backwards(A, B, d);
+    _constraint_to_go->propagate_backwards(
+        A, B, d, tmp.sparse_A ? &tmp.A_sparse : nullptr,
+        tmp.sparse_B ? &tmp.B_sparse : nullptr);
 
     // add current step intermediate constraint
     _constraint_to_go->add(_constraint[i]);

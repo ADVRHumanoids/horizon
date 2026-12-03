@@ -237,6 +237,37 @@ class HorizonPythonInterop(unittest.TestCase):
             self.assertLess(corrected_violation, 1e-4)
             np.testing.assert_allclose(solution, reference, atol=1e-4)
 
+    def test_sparse_dynamics_matches_dense_backward_pass(self):
+        # Sparse A, B (a double integrator: identity and dt blocks, A 19% and
+        # B 17% nonzero, below the 25% threshold) take the sparse products; a fully coupled system falls back to dense. Either
+        # way the iterates must match the dense backward pass to rounding.
+        def solve(sparse, coupled):
+            n, dt = 15, .1
+            problem = Problem(n, abstract_casadi_type=cs.MX)
+            problem.setDt(dt)
+            p = problem.createStateVariable("p", 4)
+            v = problem.createStateVariable("v", 4)
+            a = problem.createInputVariable("a", 4)
+            f = problem.createInputVariable("f", 2)  # enters a constraint only
+            M = np.full((4, 4), .3) + np.eye(4) if coupled else np.eye(4)
+            problem.setDiscreteDynamics(cs.vertcat(M @ p + dt*v + dt**2*a, M @ v + dt*a + (dt*cs.sin(p) if coupled else 0)))
+            problem.setInitialState(np.zeros(8))
+            problem.createConstraint("couple", a[:2] - f, nodes=range(n))
+            problem.createIntermediateResidual("effort", .1*cs.vertcat(a, f))
+            problem.createFinalConstraint("goal", p - [1., -.5, .3, .2])
+            problem.createFinalResidual("rest", v)
+            solver = Solver.make_solver("ilqr", problem, {
+                "ilqr.max_iter": 50, "ilqr.enable_gn": True, "ilqr.sparse_dynamics": sparse})
+            solver.set_iteration_callback(lambda _: True)
+            self.assertTrue(solver.solve())
+            return len(solver.ilqr.getIterationHistory()), np.asarray(solver.ilqr.getStateTrajectory())
+
+        for coupled in (False, True):
+            dense_iterations, dense = solve(False, coupled)
+            sparse_iterations, states = solve(True, coupled)
+            self.assertEqual(sparse_iterations, dense_iterations)
+            np.testing.assert_allclose(states, dense, atol=1e-10)
+
     def test_node_merit_weights_keep_full_steps_on_long_horizons(self):
         # A path on the unit circle, constrained at every node: the global
         # merit weight (largest multiplier, times N on the terminal node)

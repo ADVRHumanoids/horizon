@@ -486,6 +486,12 @@ struct IterativeLQR::Temporaries
     // temporary for S*A
     Eigen::MatrixXd S_A;
 
+    // sparse views of the dynamics Jacobians (ilqr.sparse_dynamics), used
+    // when sparse_A / sparse_B; S*B for the sparse Huu
+    Eigen::SparseMatrix<double> A_sparse, B_sparse;
+    bool sparse_A = false, sparse_B = false;
+    Eigen::MatrixXd S_B;
+
     // feasible constraint
     Eigen::MatrixXd Cf, Df;
     Eigen::VectorXd hf;
@@ -544,7 +550,10 @@ struct IterativeLQR::ConstraintToGo
 
     void set(const Constraint &constr);
 
-    void propagate_backwards(MatConstRef A, MatConstRef B, VecConstRef d);
+    // As / Bs: optional sparse copies of A / B, used instead when given
+    void propagate_backwards(MatConstRef A, MatConstRef B, VecConstRef d,
+                             const Eigen::SparseMatrix<double> *As = nullptr,
+                             const Eigen::SparseMatrix<double> *Bs = nullptr);
 
     void add(const Constraint &constr);
 

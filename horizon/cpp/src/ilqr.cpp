@@ -193,6 +193,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _it_filt.gamma = value_or(opt, "ilqr.filter_gamma", 0.20);
     _use_it_filter = value_or(opt, "ilqr.use_filter", 0);
     _soc_enabled = value_or(opt, "ilqr.second_order_correction", 0);
+    _sparse_dynamics = value_or(opt, "ilqr.sparse_dynamics", 0);
     _constraint_gn_weight = value_or(opt, "ilqr.constraint_gn_weight", 0.0);
     _constraint_gn_gradient = value_or(opt, "ilqr.constraint_gn_gradient", 0);
     if (!std::isfinite(_constraint_gn_weight) || _constraint_gn_weight < 0)
@@ -2549,15 +2550,30 @@ void IterativeLQR::ConstraintToGo::set(const IterativeLQR::Constraint &constr)
     _D.array().topRows(_dim) = 0; // note! we assume no input dependence here!
 }
 
-void IterativeLQR::ConstraintToGo::propagate_backwards(MatConstRef A,
-                                                       MatConstRef B,
-                                                       VecConstRef d)
+void IterativeLQR::ConstraintToGo::propagate_backwards(
+    MatConstRef A, MatConstRef B, VecConstRef d,
+    const Eigen::SparseMatrix<double> *As, const Eigen::SparseMatrix<double> *Bs)
 {
     // tbd: avoid allocations
 
-    _D.topRows(_dim) = C() * B;
+    if (Bs)
+    {
+        _D.topRows(_dim) = Eigen::MatrixXd(C() * *Bs);
+    }
+    else
+    {
+        _D.topRows(_dim) = C() * B;
+    }
     _h.head(_dim) = h() + C() * d; // note: check sign!
-    _C.topRows(_dim) = C() * A;    // note: C must be modified last!
+    // note: C must be modified last!
+    if (As)
+    {
+        _C.topRows(_dim) = Eigen::MatrixXd(C() * *As);
+    }
+    else
+    {
+        _C.topRows(_dim) = C() * A;
+    }
 }
 
 void IterativeLQR::ConstraintToGo::add(const Constraint &constr)

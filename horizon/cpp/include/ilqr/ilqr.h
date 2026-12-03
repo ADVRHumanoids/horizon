@@ -607,6 +607,14 @@ class IterativeLQR
     bool _use_it_filter;
     bool _soc_enabled = false;
 
+    // ilqr.sparse_dynamics: in the backward pass, multiply the dynamics
+    // Jacobians A, B as sparse matrices when at most a quarter of their
+    // entries are nonzero (exact zeros, detected per node and iteration).
+    // Multibody integrators give e.g. A = [Jq dt*Jv; 0 I], mostly identity
+    // blocks, and B with zero force columns. Same result up to rounding.
+    bool _sparse_dynamics = false;
+    void prepare_sparse_dynamics(int i);
+
     // ilqr.constraint_gn_weight = rho > 0 adds the Gauss-Newton Hessian of
     // the augmented-Lagrangian term rho/2 |h|^2 of every equality constraint
     // C dx + D du + h to its node's Hessian: rho [C D]'[C D]. With
