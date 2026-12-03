@@ -22,7 +22,7 @@ from horizon.solvers import Solver, pyilqr
 def run(options):
     urdf = options.urdf
     robot = NativeRobot(urdf)
-    q0 = standing_configuration(robot, collision_free=True)
+    q0 = standing_configuration(robot, collision_free=False)
 
     # Load the full robot sphere model and its pair exclusions.
     geometry = CollisionSpheres.from_urdf(urdf)
@@ -44,33 +44,37 @@ def run(options):
 
     # Fix the first four frame positions and track the fifth, the tool.
     points = robot.framePositions(frames, q)
-    tool_target = initial[4] + [.4, .0, -0.9]
+    tool_target = initial[4] + [.4, -.2, -0.9]
     target = problem.createParameter("tool_target", 3)
     target.assign(tool_target)
     problem.createConstraint("feet", cs.vertcat(*[points[:, i]-initial[i] for i in range(4)]),
                              nodes=range(1, n+1))
 
     # Add the running objective and task-specific terms.
-    problem.createIntermediateResidual("effort", .05*v/np.sqrt(2*n))
-    problem.createFinalResidual("target", 100*(points[:, 4]-target)/np.sqrt(2))
+    # Make floating-base velocity 100x costlier than joint velocity, so the
+    # arm does the reaching. With the feet fixed the base moves only through
+    # the legs; a far target still needs it, but it tilts less.
+    effort_weight = np.ones(robot.nv)
+    effort_weight[:6] = 10.0
+    problem.createIntermediateResidual("effort", .05*effort_weight*v/np.sqrt(2*n))
+    # The tool target is a final constraint, not a weighted residual: a
+    # residual heavy enough to reach the far target overpowers the collision
+    # cost (it ends 3 cm in self-collision) and needs its exact Hessian.
+    problem.createFinalConstraint("target", points[:, 4]-target)
 
     # Configure iLQR and its numerical tolerances.
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
-        "ilqr.enable_gn": True, "ilqr.merit_der_threshold": 1e-7, "ilqr.huu_reg": .001/n,
-        # The large tool displacement needs damping at the standing pose.
-        # Reduce it as steps are accepted so final refinement stays fast.
-        "ilqr.hxx_reg": 10.0 if options.globalization == "legacy" else 0.0,
+        "ilqr.enable_gn": True, "ilqr.merit_der_threshold": 1e-7, "ilqr.huu_reg": 0.0,
         "ilqr.globalization": options.globalization,
+        # Weigh each node's foot constraints by its own multiplier in the
+        # line-search merit: the horizon-wide maximum rejects good steps,
+        # increasingly with the number of nodes.
+        "ilqr.merit_weights": "node" if options.globalization == "legacy" else "global",
         "ilqr.hxx_reg_growth_factor": 10.0,
         "ilqr.constr_decomp_type": "qr", "ilqr.constraint_violation_threshold": 1e-7,
         "ilqr.defect_norm_threshold": 1e-7,
         "ilqr.enable_auglag": True,
-        "ilqr.rho_base": 100.0,
-        # The far tool target is a large, nonlinear residual on the early
-        # iterates: use its exact (PSD-projected) Hessian, not Gauss-Newton.
-        "ilqr.exact_residual_hessian": ["target"],
-        # Recover full steps that the curved foot constraints would reject.
-        "ilqr.second_order_correction": True})
+        "ilqr.rho_base": 100.0})
     pairs = self_collision_pairs(geometry, disabled_pairs=policy)
 
     # This cost batches collision values and derivatives on the Kokkos backend.
@@ -84,10 +88,11 @@ def run(options):
     converged = solver.solve()
     solver.print_timings()
 
-    # Check tool tracking, foot drift and, when enabled, clearance.
+    # Check tool tracking, foot drift and clearance. Node 0 is the given
+    # initial state, which may start in collision: only the solved nodes count.
     error, drift = motion_error(robot, frames, solver.getSolutionDict()["q"], initial, tool_target)
     minimum = min(np.min(self_collision(robot, state, geometry, disabled_pairs=policy))
-                  for state in solver.getSolutionDict()["q"].T)
+                  for state in solver.getSolutionDict()["q"][:, 1:].T)
     print(f"Tool error: {error:g}; foot drift: {drift:g}; self clearance: {minimum:g}")
     _, derivative_batches = collision.batch_counts()
     print(f"Collision derivative batches: {derivative_batches}")
@@ -99,7 +104,9 @@ def run(options):
 
 def main():
     # Keep Kokkos alive until run() has destroyed the solver and its cost clones.
-    options = parse_options(nodes=30, iterations=80, dt=None)
+    # 3 s: from the standing pose the tool reaches the target within the
+    # 1 rad/s joint speed limit (2.5 s is infeasible).
+    options = parse_options(nodes=30, iterations=150, dt=None, horizon=3.)
     runtime = pyilqr.KokkosRuntime()
     try:
         return run(options)
