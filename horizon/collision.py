@@ -170,6 +170,15 @@ class CollisionSpheres:
             raise ValueError("collision geometry must contain named link spheres")
         self.native = tuple(pyilqr.LinkSphere(*sphere) for sphere in self.spheres)
 
+    def excluding(self, links):
+        """The spheres not on the given links: e.g. lower legs and feet, which
+        touch the ground, excluded from environment collision."""
+        links = {links} if isinstance(links, str) else set(links)
+        unknown = links - {sphere[0] for sphere in self.spheres}
+        if unknown:
+            raise ValueError(f"no collision spheres on links {sorted(unknown)}")
+        return CollisionSpheres([sphere for sphere in self.spheres if sphere[0] not in links])
+
     @classmethod
     def from_urdf(cls, path):
         spheres = []
@@ -229,6 +238,17 @@ def self_collision(robot, q, geometry, *, disabled_pairs=()):
                       ("self_collision", id(geometry), tuple(sorted(disabled))))
 
 
-def environment_collision(robot, q, geometry, sdf):
-    """Signed sphere-to-SDF clearances, one per robot sphere, evaluated in C++."""
+def environment_collision(robot, q, geometry, sdf, *, disabled_links=()):
+    """Signed sphere-to-SDF clearances, one per robot sphere, evaluated in C++.
+
+    disabled_links blacklists links against the environment (for instance the
+    feet and lower legs standing on the ground plane); their spheres are
+    skipped. Self-collision pairs are unaffected.
+    """
+    if disabled_links:
+        key = ("environment_subset", id(geometry), tuple(sorted(disabled_links)))
+        subset = robot._functions.get(key)
+        if subset is None:
+            subset = robot._functions[key] = geometry.excluding(disabled_links)
+        geometry = subset
     return _clearance(robot, q, geometry, [], sdf, ("environment_collision", id(geometry), id(sdf)))
