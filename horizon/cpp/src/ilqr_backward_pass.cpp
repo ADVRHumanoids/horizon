@@ -7,12 +7,25 @@ struct HessianIndefinite : std::runtime_error
 
 void IterativeLQR::backward_pass()
 {
+    // Retry with increased regularization until the Hessians are positive
+    // definite. A loop, not recursion: in RTI mode the regularization restarts
+    // at its limit, so nonfinite derivatives would otherwise recurse forever.
+    while (!backward_pass_attempt())
+    {
+    }
+}
+
+bool IterativeLQR::backward_pass_attempt()
+{
     _bound_multiplier_max = 0;
     TIC(backward_pass);
 
     // initialize backward recursion from final cost..
     _value.back().S = _cost.back().Q();
     _value.back().s = _cost.back().q();
+
+    add_constraint_gn(_N, _value.back().S, nullptr, nullptr, _value.back().s,
+                      nullptr);
 
     // regularize final cost
     _value.back().S.diagonal().array() += _hxx_reg;
@@ -54,14 +67,18 @@ void IterativeLQR::backward_pass()
             {
                 throw;
             }
-            increase_regularization();
+            if (!increase_regularization())
+            {
+                throw ilqr::RegularizationLimit(
+                    "iLQR regularization limit reached in the backward pass");
+            }
             if (_verbose)
             {
                 std::cout << "increasing reg at k = " << i
                           << ", hxx_reg = " << _hxx_reg << "\n";
             }
             // retry with increased reg
-            return backward_pass();
+            return false;
         }
     }
 
@@ -146,6 +163,38 @@ void IterativeLQR::backward_pass()
                          .cwiseAbs()
                          .maxCoeff());
     }
+    return true;
+}
+
+void IterativeLQR::add_constraint_gn(int k, Eigen::MatrixXd &Hxx,
+                                     Eigen::MatrixXd *Huu, Eigen::MatrixXd *Hux,
+                                     Eigen::VectorXd &hx,
+                                     Eigen::VectorXd *hu) const
+{
+    const auto &constraint = _constraint[k];
+    if (_constraint_gn_weight <= 0 || !constraint.is_valid() ||
+        constraint.size() == 0)
+    {
+        return;
+    }
+    const double rho = _constraint_gn_weight;
+    const auto &C = constraint.C();
+    Hxx.noalias() += rho * C.transpose() * C;
+    if (_constraint_gn_gradient)
+    {
+        hx.noalias() += rho * C.transpose() * constraint.h();
+    }
+    if (!Huu)
+    {
+        return;
+    }
+    const auto &D = constraint.D();
+    Huu->noalias() += rho * D.transpose() * D;
+    Hux->noalias() += rho * D.transpose() * C;
+    if (_constraint_gn_gradient)
+    {
+        hu->noalias() += rho * D.transpose() * constraint.h();
+    }
 }
 
 void IterativeLQR::backward_pass_iter(int i)
@@ -211,6 +260,7 @@ void IterativeLQR::backward_pass_iter(int i)
     {
         tmp.Huu.diagonal().array() += _damping * _global_udiag.col(i).array();
     }
+    add_constraint_gn(i, tmp.Hxx, &tmp.Huu, &tmp.Hux, tmp.hx, &tmp.hu);
     TOC(form_value_fn_inner);
 
     // print
@@ -705,7 +755,7 @@ bool IterativeLQR::auglag_update()
     return true;
 }
 
-void IterativeLQR::increase_regularization()
+bool IterativeLQR::increase_regularization()
 {
     // Starting from zero used to jump directly to 1000 with the default
     // growth factor, overwhelming small running costs on long horizons.
@@ -713,9 +763,24 @@ void IterativeLQR::increase_regularization()
         std::max({_hxx_reg_base, 1e-9, _hxx_reg * _hxx_reg_growth_factor});
     if (!std::isfinite(next) || next > 1e12)
     {
-        throw std::runtime_error("iLQR regularization limit exceeded");
+        if (_rti)
+        {
+            // A controller must not stop on a bad tick. The regularization
+            // persists across real-time iterations, so rejected steps under a
+            // fast-changing problem accumulate: restart it instead.
+            _hxx_reg = std::max(_hxx_reg_base, _hxx_reg_initial);
+            if (_verbose)
+            {
+                std::cout << "[ilqr] regularization limit reached, restarting\n";
+            }
+            return false;
+        }
+        // Offline, stop the solve and keep the last accepted trajectory
+        // (solve returns false) rather than discarding the run.
+        throw ilqr::RegularizationLimit("iLQR regularization limit exceeded");
     }
     _hxx_reg = next;
+    return true;
 }
 
 void IterativeLQR::reduce_regularization()

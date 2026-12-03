@@ -82,15 +82,19 @@ void bindIlqrPinocchio(py::module_ &m)
            const std::vector<LinkSphere> &spheres,
            const std::vector<std::pair<int, int>> &pairs,
            std::shared_ptr<SdfGrid> grid, double weight, double margin,
-           double smoothing)
+           double smoothing, int state_size, int configuration_offset)
         {
             return std::make_shared<DeviceCollisionCost>(
                 exportDeviceRobot(*robot.model, SphereModel(spheres)),
-                std::move(grid), pairs, weight, margin, smoothing);
+                std::move(grid), pairs, weight, margin, smoothing, state_size,
+                configuration_offset);
         },
         py::arg("spheres"), py::arg("pairs"), py::arg("grid") = nullptr,
         py::arg("weight") = 1., py::arg("margin") = .02,
-        py::arg("smoothing") = .005);
+        py::arg("smoothing") = .005, py::arg("state_size") = 0,
+        py::arg("configuration_offset") = 0,
+        "state_size: the solver state size when it stores more than q (0: nq);"
+        " configuration_offset: where q starts in it.");
 #endif
     cls.def(py::init<const std::string &>(), py::arg("urdf"))
         .def_property_readonly("nq",

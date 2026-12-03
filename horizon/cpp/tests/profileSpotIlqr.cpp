@@ -391,12 +391,20 @@ int main(int argc, char **argv)
                                 success = false;
                             }
                         }
-                        auto before = problem.phaseTimings();
+                        // Each solve() clears the solver's timings: collect
+                        // the samples' phases here.
+                        std::map<std::string, std::vector<double>> phases;
                         Metrics last;
                         for (int i = 0; i < samples; ++i)
                         {
                             phase = "sample " + std::to_string(i + 1);
                             last = problem.solve();
+                            for (const auto &[phase, values] :
+                                 problem.phaseTimings())
+                            {
+                                auto &all = phases[phase];
+                                all.insert(all.end(), values.begin(), values.end());
+                            }
                             success = success && valid(last);
                             quality_samples.push_back(last);
                             wall.push_back(last.solve_ms);
@@ -404,7 +412,6 @@ int main(int argc, char **argv)
                         }
                         phase = "function profiling";
                         auto micro = problem.profileFunctions(function_samples);
-                        auto after = problem.phaseTimings();
                         Statistics solve(wall);
                         double baseline_ratio = 0;
                         if (!baseline.empty())
@@ -485,12 +492,9 @@ int main(int argc, char **argv)
                         }
                         entry << "],\"phase_us\":{";
                         bool first_phase = true;
-                        for (const auto &[phase, values] : after)
+                        for (const auto &[phase, values] : phases)
                         {
-                            size_t skip = before.count(phase)
-                                ? before.at(phase).size()
-                                : 0;
-                            if (skip == values.size())
+                            if (values.empty())
                             {
                                 continue;
                             }
@@ -501,8 +505,7 @@ int main(int argc, char **argv)
                             first_phase = false;
                             entry << quote(phase) << ":";
                             write(entry,
-                                  Statistics(std::vector<double>(
-                                      values.begin() + skip, values.end())));
+                                  Statistics(values));
                         }
                         entry << "}";
                         if (baseline_ratio)

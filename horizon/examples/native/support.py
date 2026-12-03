@@ -41,13 +41,14 @@ def contact_equilibrium(robot, q, contacts, selection):
 
 
 def parse_options(nodes=30, iterations=50, dt=0.1, *, arm=False, default_urdf=None,
-                  action_choices=None, default_action=None, backend_choices=None, horizon=2.):
+                  action_choices=None, default_action=None, backend_choices=None, horizon=2.,
+                  configure=None, threads=1):
     """Parse the options shared by every lesson, with lesson-specific defaults."""
     root = Path(__file__).resolve().parents[2] / "cpp"
     parser = argparse.ArgumentParser(description=__import__("__main__").__doc__,
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("-N", "--nodes", type=int, default=nodes, help="number of shooting intervals")
-    parser.add_argument("--threads", type=int, default=1, help="iLQR worker threads")
+    parser.add_argument("--threads", type=int, default=threads, help="iLQR worker threads")
     parser.add_argument("--max-iterations", type=int, default=iterations, help="solver iteration limit")
     parser.add_argument("--dt", type=float, default=dt, help="interval duration in seconds")
     default_model = default_urdf or root / ("examples/data/planar_arm.urdf" if arm else "tests/data/kyon_full_spheres.urdf")
@@ -58,14 +59,21 @@ def parse_options(nodes=30, iterations=50, dt=0.1, *, arm=False, default_urdf=No
     parser.add_argument("--quiet", action="store_true", help="suppress iteration reports")
     parser.add_argument("--visualize", action="store_true", help="show the solved trajectory")
     parser.add_argument("--mesh", type=Path, help="mesh to display for a custom environment SDF")
+    parser.add_argument("--viewer-host", default="127.0.0.1",
+                        help="Viser bind address (e.g. a VPN interface address, or 0.0.0.0 for all)")
     parser.add_argument("--viewer-port", type=int, default=8080, help="Viser server port (0 chooses an available port)")
+    parser.add_argument("--visualization-seconds", type=float, default=0,
+                        help="close the viewer after this many seconds; 0 waits until interrupted")
     if action_choices is not None:
         parser.add_argument("--action", choices=action_choices, default=default_action)
     if backend_choices is not None:
         parser.add_argument("--backend", choices=backend_choices, default=backend_choices[0],
                             help="robot model implementation")
+    if configure is not None:
+        configure(parser)  # lesson-specific arguments
     args = parser.parse_args()
     if (args.nodes < 2 or args.threads < 0 or args.max_iterations < 1 or not 0 <= args.viewer_port <= 65535
+            or not np.isfinite(args.visualization_seconds) or args.visualization_seconds < 0
             or (args.dt is not None and (not np.isfinite(args.dt) or args.dt <= 0))):
         parser.error("nodes >= 2, threads >= 0, max-iterations >= 1, dt > 0, a valid port, and visualization-seconds >= 0 are required")
     if args.dt is None:

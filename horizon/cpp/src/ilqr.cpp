@@ -155,6 +155,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _use_kkt_solver = value_or(opt, "ilqr.use_kkt_solver", 0);
 
     _hxx_reg = value_or(opt, "ilqr.hxx_reg", 0.0);
+    _hxx_reg_initial = _hxx_reg;
     _hxx_reg_base = value_or(opt, "ilqr.hxx_reg_base", 0.0);
     _hxx_reg_growth_factor = value_or(opt, "ilqr.hxx_reg_growth_factor", 1e3);
     _huu_reg = value_or(opt, "ilqr.huu_reg", 0.0);
@@ -174,11 +175,19 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
         value_or<std::string>(opt, "ilqr.codegen_workdir", "/tmp");
     _codegen_enabled = value_or(opt, "ilqr.codegen_enabled", 0);
     _enable_line_search = value_or(opt, "ilqr.enable_line_search", 1);
+    _step_check = value_or(opt, "ilqr.step_check", 1);
 
     _it_filt.beta = value_or(opt, "ilqr.filter_beta", 0.99);
     _it_filt.gamma = value_or(opt, "ilqr.filter_gamma", 0.20);
     _use_it_filter = value_or(opt, "ilqr.use_filter", 0);
     _soc_enabled = value_or(opt, "ilqr.second_order_correction", 0);
+    _constraint_gn_weight = value_or(opt, "ilqr.constraint_gn_weight", 0.0);
+    _constraint_gn_gradient = value_or(opt, "ilqr.constraint_gn_gradient", 0);
+    if (!std::isfinite(_constraint_gn_weight) || _constraint_gn_weight < 0)
+    {
+        throw std::invalid_argument(
+            "ilqr.constraint_gn_weight must be finite and nonnegative");
+    }
     const auto merit_weights =
         value_or<std::string>(opt, "ilqr.merit_weights", "global");
     if (merit_weights != "global" && merit_weights != "node")
@@ -1199,6 +1208,14 @@ bool IterativeLQR::solve(int max_iter)
                                         "' is not a native residual cost");
         }
     }
+    // Profiling and iteration history cover this solve only: accumulating
+    // across solves grows without bound in receding-horizon use (one solve
+    // per control tick, each history entry holding full trajectories).
+    {
+        std::lock_guard<std::mutex> lock(_prof_mutex);
+        _prof_info.timings.clear();
+    }
+    _fp_res_history.clear();
     // Thread-local callback prevents independent solvers overwriting each
     // other's profiling destination. Worker callbacks use the same mutex.
     on_timer_toc = [this](const char *name, double usec)
@@ -1309,14 +1326,39 @@ bool IterativeLQR::solve(int max_iter)
         }
         else
         {
-            backward_pass();
+            try
+            {
+                backward_pass();
+            }
+            catch (const ilqr::RegularizationLimit &)
+            {
+                // No positive definite Hessian at the regularization limit.
+                // Keep the current trajectory (the last accepted one, or the
+                // RTI warm start) and report failure.
+                if (_verbose)
+                {
+                    std::cout << "[ilqr] no positive definite Hessian, "
+                                 "keeping the trajectory\n";
+                }
+                return false;
+            }
         }
 
         // if line search failed, go directly
         // to next iteration
-        if (!line_search(i))
+        try
         {
-            continue;
+            if (!line_search(i))
+            {
+                continue;
+            }
+        }
+        catch (const ilqr::RegularizationLimit &)
+        {
+            // Rejected steps drove the regularization to its limit: the
+            // trajectory is still the last accepted one.
+            std::cout << "[ilqr] regularization limit reached, stopping\n";
+            return false;
         }
 
         // if the auglag approximation needs to be
@@ -1342,7 +1384,11 @@ bool IterativeLQR::solve(int max_iter)
     {
         _fp_res->acceptance_reason = "iteration_limit";
     }
-    std::cout << "max iteration reached \n";
+    if (!_rti)
+    {
+        // Real-time iterations hit the limit by design on every call.
+        std::cout << "max iteration reached \n";
+    }
 
     return false;
 }

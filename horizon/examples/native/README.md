@@ -14,6 +14,8 @@ Run them in order:
 9. `09_contact_forward`: solve a small arm motion with joint torques as controls and constrained forward dynamics.
 10. `10_contact_inverse`: use generalized acceleration and contact forces as controls, with the first six inverse-dynamics rows and contact accelerations constrained to zero.
 11. `11_accelerated_collision`: revisit lesson 8 with the Kokkos batched collision cost.
+12. `12_realtime_iteration`: turn lesson 11 into real-time iteration MPC; the tool target is a per-node parameter set each tick from a circle or, with `--interactive`, a Viser gizmo.
+13. `13_realtime_dynamics`: the same controller on whole-body dynamics: acceleration and foot forces as inputs, underactuation and position-level foot constraints, unilateral normal forces with a load-margin cost, and a posture reference projected each tick into the null space of feet and tool.
 
 `spot_motions` is a native iLQR port of the Spot jump, wheelie, leap, wall-jump,
 and twist examples. It defaults to the bundled Spot URDF and accepts `--action`,

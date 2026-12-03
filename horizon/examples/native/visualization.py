@@ -42,6 +42,13 @@ def visualize_drive(trajectory, dt, options, *, target=None):
         plt.show()
 
 
+def _free_port(host="127.0.0.1"):
+    """A free port on host: Viser reports port 0 literally."""
+    with socket.socket() as listener:
+        listener.bind((host, 0))
+        return listener.getsockname()[1]
+
+
 def _viewer_urdf(path, directory):
     """Prepare a visual URDF, using collision spheres when meshes are missing.
 
@@ -95,7 +102,7 @@ def _viewer_urdf(path, directory):
 def visualize_robot(robot, urdf, trajectory, dt, options, *, target=None,
                     collision_spheres=None, obstacle=None, mesh=None,
                     contact_frames=("contact_1", "contact_2", "contact_3", "contact_4"),
-                    tool_frame="dagana_1_base"):
+                    tool_frame=None):
     """Replay a solved robot trajectory in Viser until interrupted.
 
     ``obstacle`` is (center, radius); ``mesh`` is an STL path in world frame.
@@ -113,13 +120,12 @@ def visualize_robot(robot, urdf, trajectory, dt, options, *, target=None,
         raise ValueError("Expected a configuration trajectory with shape (nq, nodes + 1)")
     with tempfile.TemporaryDirectory(prefix="horizon-viewer-") as directory:
         prepared, base_frame = _viewer_urdf(urdf, directory)
-        port = options.viewer_port
-        if port == 0:
-            # Viser reports port 0 literally, so choose a free loopback port first.
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                port = listener.getsockname()[1]
-        server = viser.ViserServer(host="127.0.0.1", port=port)
+        if tool_frame is None:
+            # Kyon's arm gripper, or the planar arm's end effector.
+            tool_frame = "dagana_1_base" if base_frame is not None else "tool"
+        host = getattr(options, "viewer_host", "127.0.0.1")
+        port = options.viewer_port or _free_port(host)
+        server = viser.ViserServer(host=host, port=port)
         try:
             server.scene.set_up_direction("+z")
             contacts = None
@@ -183,8 +189,8 @@ def visualize_robot(robot, urdf, trajectory, dt, options, *, target=None,
                 client.camera.up_direction = (0, 0, 1)
 
             start = previous = time.monotonic()
-            print(f"Viser: http://127.0.0.1:{server.get_port()} (Ctrl-C to stop)", flush=True)
-            while True:
+            print(f"Viser: http://{host}:{server.get_port()} (Ctrl-C to stop)", flush=True)
+            while not options.visualization_seconds or time.monotonic() - start < options.visualization_seconds:
                 now = time.monotonic()
                 if play.value:
                     clock.value = (clock.value + now - previous) % duration

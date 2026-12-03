@@ -106,6 +106,35 @@ class HorizonPythonInterop(unittest.TestCase):
                     restored = cs.Function.deserialize(saved["dynamics"])
                     self.assertAlmostEqual(float(restored(.2, .1, dt)[0]), .225)
 
+    def test_resolve_picks_up_constraint_targets_and_skips_unchanged_structure(self):
+        N = 6
+        problem = Problem(N, abstract_casadi_type=cs.MX)
+        x = problem.createStateVariable("x", 1)
+        u = problem.createInputVariable("u", 1)
+        problem.setDynamics(u); problem.setDt(.2); problem.setInitialState([0])
+        problem.createIntermediateResidual("effort", u)
+        endpoint = problem.createFinalConstraint("endpoint", x)
+        solver = Solver.make_solver("ilqr", problem, {"ilqr.max_iter": 30})
+        solver.set_iteration_callback(lambda _: True)
+        refreshes = []
+        update = solver._update_nodes
+        solver._update_nodes = lambda: refreshes.append(1) or update()
+        iterations_timed, histories = [], []
+        for goal in (.5, .5, -.3):
+            endpoint.setBounds(goal, goal)
+            self.assertTrue(solver.solve())
+            self.assertAlmostEqual(float(solver.x_opt[0, -1]), goal, places=6)
+            iterations_timed.append(len(solver.ilqr.getProfilingInfo().timings.get("solve", [])))
+            histories.append(len(solver.ilqr.getIterationHistory()))
+        # Profiling and iteration history cover the last solve only ("solve"
+        # is timed per iteration; empty without profiling): receding-horizon
+        # loops must not accumulate them, so the warm-started repeat records
+        # no more than the first.
+        self.assertLessEqual(iterations_timed[1], iterations_timed[0])
+        self.assertTrue(0 < histories[1] <= histories[0])
+        # The repeated goal reuses the solver structures; a new one rebuilds them.
+        self.assertEqual(len(refreshes), 2)
+
     def test_native_graph_parameters_nested_calls_and_lifetime(self):
         x = cs.MX.sym("x"); u = cs.MX.sym("u"); p = cs.MX.sym("p")
         z = cs.SX.sym("z")

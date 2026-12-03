@@ -326,6 +326,20 @@ if(HORIZON_WITH_PINOCCHIO)
                 set_tests_properties(python_native_11_accelerated_collision PROPERTIES
                     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." TIMEOUT 300 RUN_SERIAL TRUE)
                 horizon_add_visual_test(11_accelerated_collision)
+                add_test(NAME python_native_12_realtime_iteration COMMAND ${CMAKE_COMMAND} -E env
+                    "HORIZON_PYILQR_EXTENSION=$<TARGET_FILE:pyilqr>"
+                    "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1"
+                    "${horizon_test_python}" -m horizon.tests.run_native_example horizon.examples.native.12_realtime_iteration)
+                set_tests_properties(python_native_12_realtime_iteration PROPERTIES
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." TIMEOUT 300 RUN_SERIAL TRUE)
+                horizon_add_visual_test(12_realtime_iteration)
+                add_test(NAME python_native_13_realtime_dynamics COMMAND ${CMAKE_COMMAND} -E env
+                    "HORIZON_PYILQR_EXTENSION=$<TARGET_FILE:pyilqr>"
+                    "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1"
+                    "${horizon_test_python}" -m horizon.tests.run_native_example horizon.examples.native.13_realtime_dynamics)
+                set_tests_properties(python_native_13_realtime_dynamics PROPERTIES
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." TIMEOUT 300 RUN_SERIAL TRUE)
+                horizon_add_visual_test(13_realtime_dynamics)
             endif()
         endif()
     endif()

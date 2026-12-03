@@ -438,6 +438,10 @@ bool IterativeLQR::line_search(int iter)
         }
     }
 
+    // Without line search, a finite full step is judged once (step check)
+    // and rejected outright, instead of being shortened.
+    bool step_rejected = false;
+
     // run line search
     while (alpha >= alpha_min)
     {
@@ -448,7 +452,9 @@ bool IterativeLQR::line_search(int iter)
         }
         catch (const ilqr::EvaluationError &)
         {
-            if (!_enable_line_search)
+            // Without line search, still back off nonfinite trials in RTI:
+            // a controller must not stop on one bad step.
+            if (!_enable_line_search && !_rti)
             {
                 throw;
             }
@@ -501,10 +507,47 @@ bool IterativeLQR::line_search(int iter)
             _fp_accepted = 0;
         }
 
-        // if line search disabled, we accept
+        // Without line search the step is not shortened to protect the
+        // whole horizon (in RTI only the first input is applied). A
+        // nonfinite trial would poison the next linearization, so it backs
+        // off like a failed line search. A finite one is judged trust-region
+        // style by its actual vs first-order predicted merit reduction, and
+        // the regularization adapts to how well the model predicted. A merit
+        // increase rejects the step offline; in RTI the step is still taken:
+        // the kept warm start's first input was computed for another state,
+        // so applying it violates the dynamics, which is worse.
         if (!_enable_line_search)
         {
-            _fp_res->accepted = true;
+            _fp_res->accepted = std::isfinite(_fp_res->merit);
+            if (_fp_res->accepted && _step_check)
+            {
+                const double actual = merit - _fp_res->merit;
+                const double predicted = -alpha * merit_der;
+                _fp_res->actual_reduction = actual;
+                _fp_res->predicted_reduction = predicted;
+                const double tolerance = merit_roundoff +
+                    16 * std::numeric_limits<double>::epsilon() *
+                        (1 + std::abs(merit));
+                if (actual < -tolerance && !_rti)
+                {
+                    _fp_res->accepted = false;
+                    step_rejected = true;
+                }
+                else
+                {
+                    const double ratio = predicted > 0 ? actual / predicted
+                        : actual < -tolerance       ? -1.
+                                                    : 1.;
+                    if (ratio > .75)
+                    {
+                        reduce_regularization();
+                    }
+                    else if (ratio < .25)
+                    {
+                        increase_regularization();
+                    }
+                }
+            }
         }
 
         // invoke user defined callback
@@ -524,7 +567,7 @@ bool IterativeLQR::line_search(int iter)
             break;
         }
 
-        if (_fp_res->accepted)
+        if (_fp_res->accepted || step_rejected)
         {
             break;
         }
@@ -546,7 +589,11 @@ bool IterativeLQR::line_search(int iter)
         _fp_res->alpha = 0;
         _fp_res->merit = merit;
         report_result(*_fp_res);
-        std::cout << "[ilqr] line search failed, increasing regularization..\n";
+        if (!_rti)
+        {
+            std::cout << "[ilqr] line search failed, increasing "
+                         "regularization..\n";
+        }
         increase_regularization();
         _fp_accepted = 0;
         return false;
@@ -615,7 +662,10 @@ bool IterativeLQR::should_stop()
     if (std::fabs(_fp_res->merit_der) <
         merit_der_threshold * (1 + std::abs(_fp_res->merit)))
     {
-        std::cout << "exiting due to small merit derivative \n";
+        if (!_rti)
+        {
+            std::cout << "exiting due to small merit derivative \n";
+        }
         return true;
     }
 

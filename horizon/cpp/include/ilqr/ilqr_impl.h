@@ -13,6 +13,17 @@ namespace cs = casadi;
 
 extern thread_local utils::Timer::TocCallback on_timer_toc;
 
+namespace horizon::ilqr
+{
+// Thrown by backward_pass() in RTI mode when no regularization makes the
+// Hessian positive definite (nonfinite derivatives): solve() keeps the current
+// trajectory for this tick instead of failing the controller.
+struct RegularizationLimit : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+} // namespace horizon::ilqr
+
 struct IterativeLQR::GlobalizationModel
 {
     Eigen::SparseMatrix<double> H, J;

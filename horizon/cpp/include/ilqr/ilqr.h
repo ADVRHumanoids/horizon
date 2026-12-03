@@ -261,8 +261,10 @@ class IterativeLQR
     getParameterValue(const std::string &pname,
                       const std::vector<int> &indices = {}) const;
 
+    // Timings of the last solve() only; each solve() clears them.
     const utils::ProfilingInfo &getProfilingInfo() const;
 
+    // Forward-pass results of the last solve() only; each solve() clears them.
     const std::vector<ForwardPassResult> &getIterationHistory() const;
 
     const std::map<std::string, Eigen::MatrixXd> &getConstraintsValues() const;
@@ -390,6 +392,9 @@ class IterativeLQR
     void report_result(const ForwardPassResult &fpres);
 
     void backward_pass();
+    // One backward pass; false if the Hessian was indefinite and the
+    // regularization was increased (retry).
+    bool backward_pass_attempt();
 
     void backward_pass_iter(int i);
 
@@ -397,13 +402,18 @@ class IterativeLQR
 
     void optimize_initial_state();
 
-    void increase_regularization();
+    // Returns false when the limit is reached in RTI mode (where it restarts
+    // the regularization instead of throwing).
+    bool increase_regularization();
 
     void reduce_regularization();
 
     FeasibleConstraint handle_constraints(int i);
 
     void add_bound_constraint(int k);
+    void add_constraint_gn(int k, Eigen::MatrixXd &Hxx, Eigen::MatrixXd *Huu,
+                           Eigen::MatrixXd *Hux, Eigen::VectorXd &hx,
+                           Eigen::VectorXd *hu) const;
 
     bool auglag_update();
     bool auglag_inner_converged() const;
@@ -521,6 +531,7 @@ class IterativeLQR
     double _auglag_previous_violation;
     double _hxx_reg;
     double _hxx_reg_base;
+    double _hxx_reg_initial = 0;  // restart value in real-time iteration
     double _hxx_reg_growth_factor;
     double _huu_reg;
     double _kkt_reg;
@@ -532,6 +543,9 @@ class IterativeLQR
     double _merit_der_threshold;
     double _step_length_threshold;
     bool _enable_line_search;
+    // Without line search: judge the full step by its actual vs predicted
+    // merit reduction (reject increases, adapt the regularization).
+    bool _step_check;
     bool _enable_auglag;
     bool _use_kkt_solver;
 
@@ -571,6 +585,14 @@ class IterativeLQR
     IterateFilter _it_filt;
     bool _use_it_filter;
     bool _soc_enabled = false;
+
+    // ilqr.constraint_gn_weight = rho > 0 adds the Gauss-Newton Hessian of
+    // the augmented-Lagrangian term rho/2 |h|^2 of every equality constraint
+    // C dx + D du + h to its node's Hessian: rho [C D]'[C D]. With
+    // ilqr.constraint_gn_gradient, also its gradient rho [C D]' h. The
+    // objective and merit are unchanged.
+    double _constraint_gn_weight = 0.;
+    bool _constraint_gn_gradient = false;
 
     // ilqr.merit_weights = "node": the L1 merit weighs each node's
     // constraints by twice its own multiplier norm (floored at 1% of the

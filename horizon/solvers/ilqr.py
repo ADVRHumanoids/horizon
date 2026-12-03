@@ -155,13 +155,19 @@ class SolverILQR(Solver):
         # update bounds
         self._set_bounds()
 
-        if getattr(self, "_native_compilation", None) is not None:
-            self._native_compilation.refresh_constraints(self)
+        # Constraint targets and function nodes rebuild solver structures:
+        # skip them when unchanged, so warm-started real-time iterations only
+        # pay for the iteration itself.
+        structure = self._structure_signature()
+        if structure != getattr(self, "_last_structure", None):
+            if getattr(self, "_native_compilation", None) is not None:
+                self._native_compilation.refresh_constraints(self)
 
-        self._refresh_problem_constraints()
+            self._refresh_problem_constraints()
 
-        # update nodes
-        self._update_nodes()
+            # update nodes
+            self._update_nodes()
+            self._last_structure = structure
 
         # solve
         ret = self.ilqr.solve(self.max_iter)
@@ -267,6 +273,17 @@ class SolverILQR(Solver):
             'u_opt': self.u_opt,
         }, long_field_names=True)
 
+
+    def _structure_signature(self):
+        """Nodes of every function and targets of every constraint."""
+        signature = []
+        for container in (self.prb.function_container.getCost(), self.prb.function_container.getCnstr()):
+            for name, fun in container.items():
+                signature.append((name, tuple(int(k) for k in fun.getNodes())))
+        for name, fun in self.prb.function_container.getCnstr().items():
+            signature.append((name, np.asarray(fun.getLowerBounds()).tobytes(),
+                              np.asarray(fun.getUpperBounds()).tobytes()))
+        return signature
 
     def _update_nodes(self):
 
@@ -388,7 +405,8 @@ class SolverILQR(Solver):
         if isinstance(self.prb.getDt(), Parameter):
             self.ilqr.setParameterValue('dt', self.prb.getDt().getValues())
             # print('setting dt:', self.prb.getDt().getValues())
-        else:
+        elif getattr(self, "_native_compilation", None) is None:
+            # Native problems bake a constant dt into their graphs.
             self.ilqr.setParameterValue('dt', np.full((1, self.N + 1), self.prb.getDt()))
             # print('setting dt:', np.full((1, self.N + 1), self.prb.getDt()))
 

@@ -770,13 +770,11 @@ struct Benchmark
             std::ofstream trace;
             Clock::time_point begin, iteration_begin;
             std::map<std::string, std::size_t> iteration_offsets;
+            // solve() clears the profiling timings: offsets start at 0.
             for (const auto *name :
                  {"linearize_quadratize", "backward_pass", "line_search"})
             {
-                const auto &timers = solver.getProfilingInfo().timings;
-                auto it = timers.find(name);
-                iteration_offsets[name] =
-                    it == timers.end() ? 0 : it->second.size();
+                iteration_offsets[name] = 0;
             }
             if (sample >= 0)
             {
@@ -833,8 +831,6 @@ struct Benchmark
                     return true;
                 });
             collision_backend.resetStatistics();
-            const auto before = solver.getProfilingInfo().timings;
-            const auto history_before = solver.getIterationHistory().size();
             begin = iteration_begin = Clock::now();
             const bool converged = solver.solve(iterations);
             const double ms =
@@ -891,7 +887,8 @@ struct Benchmark
                 valid = valid && converged;
             }
             const auto &history = solver.getIterationHistory();
-            const bool objective_available = history.size() > history_before;
+            // solve() clears the history: it holds this sample's iterations.
+            const bool objective_available = !history.empty();
             std::cout << "sample=" << sample << " solve_ms=" << ms
                       << " target_error=" << error << " foot_drift=" << drift
                       << " gap=" << gap << " sdf_clearance=" << min_clear
@@ -907,7 +904,7 @@ struct Benchmark
             report << "{\"solve_ms\":" << ms
                    << ",\"solver_converged\":" << (converged ? "true" : "false")
                    << ",\"iterations\":"
-                   << solver.getIterationHistory().size() - history_before
+                   << solver.getIterationHistory().size()
                    << ",\"target_error\":" << error << ",\"objective\":";
             if (objective_available)
             {
@@ -958,30 +955,20 @@ struct Benchmark
             for (const auto &[name, timings] :
                  solver.getProfilingInfo().timings)
             {
-                const auto it = before.find(name);
-                const std::size_t offset =
-                    it == before.end() ? 0 : it->second.size();
                 if (!first)
                 {
                     report << ',';
                 }
                 first = false;
                 report << '"' << name << "\":"
-                       << std::accumulate(timings.begin() +
-                                              std::min(offset, timings.size()),
-                                          timings.end(), 0.);
+                       << std::accumulate(timings.begin(), timings.end(), 0.);
             }
             report << "},\"phase_statistics\":{";
             first = true;
             for (const auto &[name, timings] :
                  solver.getProfilingInfo().timings)
             {
-                const auto it = before.find(name);
-                const std::size_t offset =
-                    it == before.end() ? 0 : it->second.size();
-                std::vector<double> values(timings.begin() +
-                                               std::min(offset, timings.size()),
-                                           timings.end());
+                std::vector<double> values(timings.begin(), timings.end());
                 if (values.empty())
                 {
                     continue;
