@@ -24,12 +24,27 @@ option(HORIZON_WITH_OPENVDB "Build OpenVDB distance-field support and mesh conve
 option(HORIZON_WITH_KOKKOS "Build Kokkos collision batches across shooting nodes" OFF)
 option(HORIZON_BENCH_KOKKOS_KERNELS "Build optional collision accumulation library comparison" OFF)
 option(HORIZON_TEST_KYON_COLLISION "Build integration test against the Kyon URDF" OFF)
+# On by default: the dense iLQR backward pass (and the header-only Pinocchio
+# algorithms compiled into Horizon) run 1.7-3x faster with AVX2/FMA than with
+# the SSE2 baseline. Turn it off for CPUs without AVX2.
 option(HORIZON_ENABLE_AVX2
-    "Compile host code with AVX2/FMA; the binaries require a CPU with AVX2" OFF)
+    "Compile host code with AVX2/FMA; the binaries require a CPU with AVX2" ON)
 
 if(HORIZON_ENABLE_AVX2)
+    if(EXISTS /proc/cpuinfo AND NOT CMAKE_CROSSCOMPILING)
+        file(STRINGS /proc/cpuinfo horizon_cpu_flags REGEX "^flags" LIMIT_COUNT 1)
+        if(NOT horizon_cpu_flags MATCHES " avx2( |$)" OR NOT horizon_cpu_flags MATCHES " fma( |$)")
+            message(WARNING "HORIZON_ENABLE_AVX2 is ON but this CPU lacks AVX2/FMA: "
+                "the binaries will not run here. Configure with -DHORIZON_ENABLE_AVX2=OFF "
+                "unless you are building for another machine.")
+        endif()
+    endif()
+    # CUDA host code too: Eigen code shared between host and CUDA objects
+    # (inline functions, Eigen::Ref temporaries) must agree, or the linker
+    # mixes AVX and SSE instantiations of the same inline function.
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mavx2>
-                        $<$<COMPILE_LANGUAGE:CXX>:-mfma>)
+                        $<$<COMPILE_LANGUAGE:CXX>:-mfma>
+                        "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler -mavx2,-mfma>")
     # AVX raises Eigen's default alignment to 32 bytes, which changes the
     # layout of Eigen members shared with libraries built without it
     # (Pinocchio, casadi_kin_dyn). Keep the SSE alignment: same ABI, AVX code.
