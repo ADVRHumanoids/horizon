@@ -4,6 +4,7 @@
 #include "compatibility_diagnostics.h"
 #include <Eigen/Core>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -185,6 +186,39 @@ class BatchedCost
     virtual double value(int node) const = 0;
     virtual Input gradient(int node) const = 0;
     virtual Input packedHessian(int node) const = 0;
+
+    /** Largest step along a direction that a geometric cost allows. */
+    struct StepLimit
+    {
+        double alpha = std::numeric_limits<double>::infinity();
+        int node = -1;  // batch column that binds, -1 if none
+        int query = -1; // cost-specific item (e.g. collision pair) that binds
+    };
+    /** Collision step control (fraction to the boundary). For each item with
+     * distance d and rate d' along `directions` (tangent columns, one per
+     * node), a step alpha may close at most tau * (max(d, 0) + allowance):
+     * alpha <= tau * (max(d, 0) + allowance) / -d'. Records the distances at
+     * `states` for stepAdmissible. Costs without geometry do not limit.
+     */
+    virtual StepLimit stepLimit(MatrixInput states, MatrixInput directions,
+                                double tau, double allowance)
+    {
+        (void)states, (void)directions, (void)tau, (void)allowance;
+        return {};
+    }
+    /** Whether trial `states` keep every item above its bound from the last
+     * stepLimit call: d_trial >= b + (1 - tau) (d - b), b = min(d, 0) -
+     * allowance. Catches what the linear rate prediction misses near the
+     * limit (e.g. rotations). It checks end points only: a step that passes
+     * through an obstacle and ends separated again is excluded by the step
+     * limit, not by this check.
+     */
+    virtual bool stepAdmissible(MatrixInput states, double tau,
+                                double allowance)
+    {
+        (void)states, (void)tau, (void)allowance;
+        return true;
+    }
 };
 
 /** Convenience adapter for stateless/reentrant C++ callbacks. For mutable

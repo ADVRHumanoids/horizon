@@ -290,6 +290,18 @@ class IterativeLQR
         int trial_count = 0, direction_solves = 0;
         int derivative_evaluations = 0, value_evaluations = 0;
         bool used_correction = false, used_restoration = false;
+        // Collision step control: the step limit of this iteration (inf
+        // when off or not binding), where it binds (node, cost, item), and
+        // the trials rejected because a distance fell below its bound.
+        double collision_alpha_max = std::numeric_limits<double>::infinity();
+        int collision_node = -1, collision_query = -1;
+        std::string collision_cost;
+        int collision_rejections = 0;
+        // Augmented Lagrangian state at the linearization point: the inner
+        // tolerances (feasibility eta, stationarity omega) and whether the
+        // inner problem counts as converged (the outer update's gate).
+        double auglag_eta = 0, auglag_omega = 0;
+        bool auglag_inner = false;
         std::string acceptance_reason;
         double hxx_reg;
         double rho;
@@ -374,7 +386,14 @@ class IterativeLQR
         std::vector<int> indices;
         Eigen::MatrixXd selected_states;
         bool full_horizon = false;
+        int offset = 0; // tangent offset of the cost's configuration block
     };
+    // Collision step control (ilqr.collision_step_tau > 0): the step limit
+    // over every batched cost along (_dx), and the trial check.
+    ilqr::BatchedCost::StepLimit collision_step_limit(std::string &cost);
+    bool collision_step_admissible(const Eigen::MatrixXd &xtrj);
+    const Eigen::MatrixXd &batched_states(BatchedCostRegistration &reg,
+                                          const Eigen::MatrixXd &states);
     std::vector<BatchedCostRegistration> _batched_costs;
 
     void linearize_quadratize_inner(int i);
@@ -537,6 +556,7 @@ class IterativeLQR
     double _kkt_reg;
     double _line_search_accept_ratio;
     double _alpha_min;
+    double _collision_step_tau = 0, _collision_step_allowance = .005;
     double _svd_threshold;
     double _constraint_violation_threshold;
     double _defect_norm_threshold;

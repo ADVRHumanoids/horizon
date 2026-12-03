@@ -65,6 +65,18 @@ class DeviceCollisionCost final : public ilqr::BatchedCost
     double value(int node) const override;
     ilqr::Input gradient(int node) const override;
     ilqr::Input packedHessian(int node) const override;
+    /** Exact surface distances (no far-pair shortcut), sphere velocities
+     * J dq, and a min-reduction of tau (max(d, 0) + allowance) / -d' over
+     * approaching items. Items are SDF spheres (when a grid exists) then
+     * pairs, in the order of the cost's residual rows.
+     */
+    StepLimit stepLimit(ilqr::MatrixInput states,
+                        ilqr::MatrixInput directions, double tau,
+                        double allowance) override;
+    bool stepAdmissible(ilqr::MatrixInput states, double tau,
+                        double allowance) override;
+    /** Exact surface distance of every item at every node (items x nodes). */
+    ilqr::Matrix distances(ilqr::MatrixInput states);
     DeviceCollisionStatistics statistics() const;
     void resetStatistics();
     static const char *executionSpace();

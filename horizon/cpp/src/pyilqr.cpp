@@ -46,6 +46,22 @@ PYBIND11_MODULE(pyilqr, m)
                       &IterativeLQR::ForwardPassResult::used_correction)
         .def_readonly("used_restoration",
                       &IterativeLQR::ForwardPassResult::used_restoration)
+        .def_readonly("collision_alpha_max",
+                      &IterativeLQR::ForwardPassResult::collision_alpha_max)
+        .def_readonly("collision_node",
+                      &IterativeLQR::ForwardPassResult::collision_node)
+        .def_readonly("collision_query",
+                      &IterativeLQR::ForwardPassResult::collision_query)
+        .def_readonly("collision_cost",
+                      &IterativeLQR::ForwardPassResult::collision_cost)
+        .def_readonly("collision_rejections",
+                      &IterativeLQR::ForwardPassResult::collision_rejections)
+        .def_readonly("auglag_eta",
+                      &IterativeLQR::ForwardPassResult::auglag_eta)
+        .def_readonly("auglag_omega",
+                      &IterativeLQR::ForwardPassResult::auglag_omega)
+        .def_readonly("auglag_inner",
+                      &IterativeLQR::ForwardPassResult::auglag_inner)
         .def_readonly("acceptance_reason",
                       &IterativeLQR::ForwardPassResult::acceptance_reason)
         .def_readonly("bound_violation",

@@ -98,7 +98,8 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
         entity->node_to_batch[entity->indices[i]] = i;
         full = full && entity->indices[i] == int(i);
     }
-    _batched_costs.push_back({entity->batch, name, entity->indices, {}, full});
+    _batched_costs.push_back(
+        {entity->batch, name, entity->indices, {}, full, offset});
     entity->synchronize = [this, name](const std::vector<int> &updated)
     {
         for (auto &registration : _batched_costs)
@@ -159,6 +160,69 @@ void IterativeLQR::prepareEvaluationBatches(const Eigen::MatrixXd &states,
             registration.batch->prepare(selected, derivatives);
         }
     }
+}
+
+const Eigen::MatrixXd &
+IterativeLQR::batched_states(BatchedCostRegistration &registration,
+                             const Eigen::MatrixXd &states)
+{
+    if (registration.full_horizon)
+    {
+        return states;
+    }
+    auto &selected = registration.selected_states;
+    selected.resize(states.rows(), registration.indices.size());
+    for (std::size_t i = 0; i < registration.indices.size(); ++i)
+    {
+        selected.col(i) = states.col(registration.indices[i]);
+    }
+    return selected;
+}
+
+ilqr::BatchedCost::StepLimit
+IterativeLQR::collision_step_limit(std::string &cost)
+{
+    ilqr::BatchedCost::StepLimit limit;
+    cost.clear();
+    for (auto &registration : _batched_costs)
+    {
+        if (registration.indices.empty())
+        {
+            continue;
+        }
+        const int n = registration.batch->tangentSize();
+        Eigen::MatrixXd directions(n, registration.indices.size());
+        for (std::size_t i = 0; i < registration.indices.size(); ++i)
+        {
+            directions.col(i) = _dx.col(registration.indices[i])
+                                    .segment(registration.offset, n);
+        }
+        auto candidate = registration.batch->stepLimit(
+            batched_states(registration, _xtrj), directions,
+            _collision_step_tau, _collision_step_allowance);
+        if (candidate.alpha < limit.alpha)
+        {
+            limit = candidate;
+            limit.node = registration.indices.at(candidate.node);
+            cost = registration.name;
+        }
+    }
+    return limit;
+}
+
+bool IterativeLQR::collision_step_admissible(const Eigen::MatrixXd &xtrj)
+{
+    for (auto &registration : _batched_costs)
+    {
+        if (!registration.indices.empty() &&
+            !registration.batch->stepAdmissible(
+                batched_states(registration, xtrj), _collision_step_tau,
+                _collision_step_allowance))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 namespace

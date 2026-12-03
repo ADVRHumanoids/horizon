@@ -163,6 +163,17 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _line_search_accept_ratio =
         value_or(opt, "ilqr.line_search_accept_ratio", 1e-4);
     _alpha_min = value_or(opt, "ilqr.alpha_min", 1e-3);
+    _collision_step_tau = value_or(opt, "ilqr.collision_step_tau", 0.);
+    _collision_step_allowance =
+        value_or(opt, "ilqr.collision_step_allowance", .005);
+    if (!(_collision_step_tau >= 0 && _collision_step_tau <= 1) ||
+        !(_collision_step_allowance >= 0) ||
+        !std::isfinite(_collision_step_allowance))
+    {
+        throw std::invalid_argument(
+            "ilqr.collision_step_tau must be in [0, 1] and "
+            "ilqr.collision_step_allowance finite and nonnegative");
+    }
     _svd_threshold = value_or(opt, "ilqr.svd_threshold", 1e-6);
     _constraint_violation_threshold =
         value_or(opt, "ilqr.constraint_violation_threshold", 1e-6);

@@ -392,6 +392,9 @@ bool IterativeLQR::line_search(int iter)
 
     _fp_res->f_der = cost_der;
     _fp_res->merit_der = merit_der;
+    _fp_res->auglag_eta = _auglag_eta;
+    _fp_res->auglag_omega = _auglag_omega;
+    _fp_res->auglag_inner = _enable_auglag && auglag_inner_converged();
 
     if (iter == 0 && !_rti)
     {
@@ -441,6 +444,31 @@ bool IterativeLQR::line_search(int iter)
     // Without line search, a finite full step is judged once (step check)
     // and rejected outright, instead of being shortened.
     bool step_rejected = false;
+
+    // Collision step control: no item (e.g. a sphere pair) may close more
+    // than tau * (max(d, 0) + allowance) in one step, so a step cannot pass
+    // through geometry the quadratic model does not see. The first trial is
+    // capped; trials are also checked on their actual distances below.
+    _fp_res->collision_alpha_max = std::numeric_limits<double>::infinity();
+    _fp_res->collision_node = _fp_res->collision_query = -1;
+    _fp_res->collision_cost.clear();
+    _fp_res->collision_rejections = 0;
+    const bool collision_step = _collision_step_tau > 0 && !_batched_costs.empty();
+    if (collision_step)
+    {
+        const auto limit = collision_step_limit(_fp_res->collision_cost);
+        _fp_res->collision_alpha_max = limit.alpha;
+        _fp_res->collision_node = limit.node;
+        _fp_res->collision_query = limit.query;
+        if (limit.alpha < alpha)
+        {
+            alpha = limit.alpha;
+        }
+        else
+        {
+            _fp_res->collision_cost.clear();
+        }
+    }
 
     // run line search
     while (alpha >= alpha_min)
@@ -494,6 +522,13 @@ bool IterativeLQR::line_search(int iter)
             std::abs(_fp_res->merit - merit) <= merit_roundoff)
         {
             _fp_res->accepted = true;
+        }
+
+        if (_fp_res->accepted && collision_step &&
+            !collision_step_admissible(_fp_res->xtrj))
+        {
+            _fp_res->accepted = false;
+            ++_fp_res->collision_rejections;
         }
 
         // if full step ok, we can reduce regularization
@@ -563,8 +598,13 @@ bool IterativeLQR::line_search(int iter)
             second_order_correction(merit, merit_der, mu_f, mu_c, h_lin,
                                     d_lin))
         {
-            ++_fp_accepted;
-            break;
+            if (!collision_step || collision_step_admissible(_fp_res->xtrj))
+            {
+                ++_fp_accepted;
+                break;
+            }
+            _fp_res->accepted = false;
+            ++_fp_res->collision_rejections;
         }
 
         if (_fp_res->accepted || step_rejected)

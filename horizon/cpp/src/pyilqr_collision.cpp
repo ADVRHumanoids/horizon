@@ -25,7 +25,56 @@ void bindIlqrCollision(py::module_ &m)
                  auto stats = cost.statistics();
                  return py::make_tuple(stats.value_batches,
                                        stats.derivative_batches);
-             });
+             })
+        .def("tangent_size", &DeviceCollisionCost::tangentSize)
+        // Evaluate the cost outside iLQR (e.g. to give another solver the
+        // same function): states holds one column per node. Returns the
+        // per-node values and, with derivatives, the tangent gradients
+        // (one column per node) and the Gauss-Newton Hessians packed by
+        // rows of their upper triangle.
+        .def(
+            "evaluate",
+            [](DeviceCollisionCost &cost, const Eigen::MatrixXd &states,
+               bool derivatives)
+            {
+                cost.prepare(states, derivatives);
+                const int n = states.cols(), nv = cost.tangentSize();
+                Eigen::VectorXd values(n);
+                for (int k = 0; k < n; ++k)
+                {
+                    values[k] = cost.value(k);
+                }
+                if (!derivatives)
+                {
+                    return py::make_tuple(values);
+                }
+                Eigen::MatrixXd gradients(nv, n),
+                    hessians(nv * (nv + 1) / 2, n);
+                for (int k = 0; k < n; ++k)
+                {
+                    gradients.col(k) = cost.gradient(k);
+                    hessians.col(k) = cost.packedHessian(k);
+                }
+                return py::make_tuple(values, gradients, hessians);
+            },
+            py::arg("states"), py::arg("derivatives") = true)
+        // Collision step control, as iLQR uses it: (alpha, node, item) for
+        // tangent `directions` (one column per node), then the trial check.
+        .def(
+            "step_limit",
+            [](DeviceCollisionCost &cost, const Eigen::MatrixXd &states,
+               const Eigen::MatrixXd &directions, double tau, double allowance)
+            {
+                const auto limit =
+                    cost.stepLimit(states, directions, tau, allowance);
+                return py::make_tuple(limit.alpha, limit.node, limit.query);
+            },
+            py::arg("states"), py::arg("directions"), py::arg("tau") = .9,
+            py::arg("allowance") = .005)
+        .def("step_admissible", &DeviceCollisionCost::stepAdmissible,
+             py::arg("states"), py::arg("tau") = .9,
+             py::arg("allowance") = .005)
+        .def("distances", &DeviceCollisionCost::distances, py::arg("states"));
 #endif
     py::class_<DistanceField, std::shared_ptr<DistanceField>>(m,
                                                               "DistanceField")
