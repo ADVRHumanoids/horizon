@@ -95,6 +95,11 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     {
         c.space = _space;
     }
+    for (auto &ineq : _inequality)
+    {
+        ineq = std::make_unique<Constraint>(_ns, _nu);
+        ineq->space = _space;
+    }
     _fp_res->defect_values.setZero(_nx, _N);
     // set options _hxx_reg_base
     _verbose = value_or(opt, "ilqr.verbose", 0);
@@ -109,6 +114,23 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
             "ilqr.compatibility_diagnostics must be off, once, or verbose");
     }
     _rti = value_or(opt, "ilqr.rti", 0);
+    {
+        const auto backend =
+            value_or<std::string>(opt, "ilqr.initial_state_qp", "");
+        if (!backend.empty() && backend != "none")
+        {
+            ilqr::QpSettings settings;
+            settings.tolerance =
+                value_or(opt, "ilqr.initial_state_qp_tolerance",
+                         std::numeric_limits<double>::quiet_NaN());
+            settings.max_iterations =
+                value_or(opt, "ilqr.initial_state_qp_max_iter", 0);
+            _qp_solver = ilqr::makeQpSolver(backend, settings);
+            _qp_info.backend = backend;
+        }
+        _qp_regularization =
+            value_or(opt, "ilqr.initial_state_qp_regularization", 1e-9);
+    }
     _step_length = value_or(opt, "ilqr.step_length", 1.0);
 
     _enable_auglag = value_or(opt, "ilqr.enable_auglag", 0);
@@ -621,49 +643,18 @@ void IterativeLQR::setConstraint(std::vector<int> indices,
         throw std::invalid_argument(
             "one constraint target is required per node");
     }
-    // add parameters to param_map
-    add_param_to_map(inter_constraint);
-
-    // create constr object
-    auto c = std::make_shared<ConstraintEntity>();
+    auto c = make_constraint_entity(inter_constraint);
+    const int constr_dim = inter_constraint.size1_out(0);
 
     // add to map
     _constr_map[inter_constraint.name()] = c;
 
     // initialize constraint value map
-    int constr_dim = inter_constraint.size1_out(0);
     _constr_values[inter_constraint.name()].setConstant(
         constr_dim, _N + 1, std::numeric_limits<double>::quiet_NaN());
 
-    // set param map
-    c->param = _param_map;
-
     // set indices
     c->indices = indices;
-
-    auto ic_fn = inter_constraint;
-    auto ic_jac = ConstraintEntity::Jacobian(inter_constraint);
-
-    if (_codegen_enabled)
-    {
-        ic_fn = utils::codegen(ic_fn, _codegen_workdir);
-        ic_jac = utils::codegen(ic_jac, _codegen_workdir);
-    }
-
-    c->setConstraint(ic_fn, ic_jac);
-    if (!dynamic_cast<const ilqr::EuclideanSpace *>(_space.get()))
-    {
-        auto local = ilqr::compileLocalDerivatives(
-            inter_constraint, *_space, ilqr::LocalDerivativeKind::Jacobian);
-        if (!local.is_null())
-        {
-            c->local = _codegen_enabled
-                ? utils::codegen(local, _codegen_workdir)
-                : local;
-            c->nativeC.setZero(constr_dim, _nx);
-            c->nativeD.setZero(constr_dim, _nu);
-        }
-    }
 
     if (_verbose)
     {
@@ -704,9 +695,91 @@ void IterativeLQR::setConstraint(std::vector<int> indices,
     updateIndices();
 }
 
+std::shared_ptr<IterativeLQR::ConstraintEntity>
+IterativeLQR::make_constraint_entity(const casadi::Function &inter_constraint)
+{
+    // add parameters to param_map
+    add_param_to_map(inter_constraint);
+
+    auto c = std::make_shared<ConstraintEntity>();
+    const int constr_dim = inter_constraint.size1_out(0);
+
+    // set param map
+    c->param = _param_map;
+
+    auto ic_fn = inter_constraint;
+    auto ic_jac = ConstraintEntity::Jacobian(inter_constraint);
+
+    if (_codegen_enabled)
+    {
+        ic_fn = utils::codegen(ic_fn, _codegen_workdir);
+        ic_jac = utils::codegen(ic_jac, _codegen_workdir);
+    }
+
+    c->setConstraint(ic_fn, ic_jac);
+    if (!dynamic_cast<const ilqr::EuclideanSpace *>(_space.get()))
+    {
+        auto local = ilqr::compileLocalDerivatives(
+            inter_constraint, *_space, ilqr::LocalDerivativeKind::Jacobian);
+        if (!local.is_null())
+        {
+            c->local = _codegen_enabled
+                ? utils::codegen(local, _codegen_workdir)
+                : local;
+            c->nativeC.setZero(constr_dim, _nx);
+            c->nativeD.setZero(constr_dim, _nu);
+        }
+    }
+    return c;
+}
+
+void IterativeLQR::setInequalityConstraint(std::vector<int> indices,
+                                           const casadi::Function &constraint,
+                                           const Eigen::VectorXd &lb,
+                                           const Eigen::VectorXd &ub)
+{
+    registerInequality(constraint.name(), make_constraint_entity(constraint),
+                       std::move(indices), lb, ub);
+}
+
+void IterativeLQR::registerInequality(const std::string &name,
+                                      std::shared_ptr<ConstraintEntity> entity,
+                                      std::vector<int> indices,
+                                      const Eigen::VectorXd &lb,
+                                      const Eigen::VectorXd &ub)
+{
+    if (indices.size() != 1 || indices[0] < 0 || indices[0] > 1)
+    {
+        throw std::invalid_argument(
+            "inequality constraints are supported on node 0 or node 1 only");
+    }
+    const int dim = entity->C().rows();
+    if (lb.size() != dim || ub.size() != dim ||
+        !(lb.array() <= ub.array()).all())
+    {
+        throw std::invalid_argument(
+            "inequality bounds must match the constraint size, lb <= ub");
+    }
+    entity->indices = indices;
+    const int node = indices[0];
+    _ineq_map[name] = InequalityEntry{std::move(entity), lb, ub, node};
+    _constr_values[name].setConstant(dim, _N + 1,
+                                     std::numeric_limits<double>::quiet_NaN());
+    updateIndices();
+}
+
 void IterativeLQR::setFinalConstraint(const casadi::Function &final_constraint)
 {
     setConstraint({_N}, final_constraint);
+}
+
+void IterativeLQR::setStateRegularization(double value)
+{
+    if (!std::isfinite(value) || value < 0)
+    {
+        throw std::invalid_argument("state regularization must be finite and non-negative");
+    }
+    _hxx_reg = _hxx_reg_base = _hxx_reg_initial = value;
 }
 
 void IterativeLQR::setIndices(const std::string &f_name,
@@ -736,6 +809,20 @@ void IterativeLQR::setIndices(const std::string &f_name,
     if (constr_it != _constr_map.end())
     {
         constr_it->second->indices = indices;
+        return;
+    }
+
+    if (_ineq_map.count(f_name))
+    {
+        if (indices.size() != 1 || indices[0] < 0 || indices[0] > 1)
+        {
+            throw std::invalid_argument(
+                "inequality constraint '" + f_name +
+                "' is supported on node 0 or node 1 only");
+        }
+        auto &entry = _ineq_map.at(f_name);
+        entry.node = indices[0];
+        entry.entity->indices = indices;
         return;
     }
 
@@ -866,29 +953,56 @@ void IterativeLQR::updateIndices()
     }
 
     // set constraints with updated indices
+    // A node's own copy of a constraint, bound to that node's evaluation context.
+    auto node_clone = [this](const ConstraintEntity::Ptr &original, int i)
+    {
+        auto clone = original->clone();
+        _evaluation_contexts[i]->diagnostics->registerIdentity(clone.get(),
+                                                               original.get());
+        if (clone->native)
+        {
+            auto &w = *clone->native;
+            w.function->setEvaluationContext(_evaluation_contexts[i]);
+            w.function->registerDiagnostics(
+                *_evaluation_contexts[i]->diagnostics, w.spec.function.get());
+            if (auto graph = dynamic_cast<ilqr::StageTangentLinearization *>(
+                    w.function.get()))
+            {
+                graph->prepareStage(*_space, _nu);
+            }
+        }
+        return clone;
+    };
+
     for (auto &item : _constr_map)
     {
         for (int i : item.second->indices)
         {
-            auto clone = item.second->clone();
-            _evaluation_contexts[i]->diagnostics->registerIdentity(
-                clone.get(), item.second.get());
-            if (clone->native)
-            {
-                auto &w = *clone->native;
-                w.function->setEvaluationContext(_evaluation_contexts[i]);
-                w.function->registerDiagnostics(
-                    *_evaluation_contexts[i]->diagnostics,
-                    w.spec.function.get());
-                if (auto graph =
-                        dynamic_cast<ilqr::StageTangentLinearization *>(
-                            w.function.get()))
-                {
-                    graph->prepareStage(*_space, _nu);
-                }
-            }
-            _constraint[i].addConstraint(std::move(clone));
+            _constraint[i].addConstraint(node_clone(item.second, i));
         }
+    }
+
+    // inequalities of nodes 0 and 1
+    for (int node = 0; node < 2; ++node)
+    {
+        auto &ineq = *_inequality[node];
+        ineq.clear();
+        ineq.geometry = _evaluation_contexts[node]->geometry;
+        std::vector<double> lb, ub;
+        for (auto &item : _ineq_map)
+        {
+            if (item.second.node != node)
+            {
+                continue;
+            }
+            ineq.addConstraint(node_clone(item.second.entity, node));
+            lb.insert(lb.end(), item.second.lb.data(),
+                      item.second.lb.data() + item.second.lb.size());
+            ub.insert(ub.end(), item.second.ub.data(),
+                      item.second.ub.data() + item.second.ub.size());
+        }
+        _ineq_lb[node] = Eigen::Map<Eigen::VectorXd>(lb.data(), lb.size());
+        _ineq_ub[node] = Eigen::Map<Eigen::VectorXd>(ub.data(), ub.size());
     }
 }
 
@@ -1229,6 +1343,11 @@ bool IterativeLQR::solve(int max_iter)
         _prof_info.timings.clear();
     }
     _fp_res_history.clear();
+    {
+        InitialStateQpInfo fresh;
+        fresh.backend = _qp_info.backend;
+        _qp_info = fresh;
+    }
     // Thread-local callback prevents independent solvers overwriting each
     // other's profiling destination. Worker callbacks use the same mutex.
     on_timer_toc = [this](const char *name, double usec)

@@ -92,6 +92,7 @@ class SolverILQR(Solver):
         # should we use GN approx for residuals?
         self.use_gn = self.opts.get('ilqr.enable_gn', False)
         self._problem_constraint_functions = {}
+        self._problem_inequality_functions = {}
 
         # set constraints, costs, bounds
         self._set_constraint()
@@ -300,6 +301,23 @@ class SolverILQR(Solver):
         self.ilqr.updateIndices()
     
     
+    def _initial_state_qp(self):
+        from ._native_problem import initial_state_qp_enabled
+        return initial_state_qp_enabled(self.opts)
+
+    @staticmethod
+    def _inequality_bounds(f):
+        """(node, lb, ub) of a constraint with inequality rows on node 0 or 1, else None."""
+        from ._native_problem import NativeCompilation
+        lower, upper = NativeCompilation._bounds(f)
+        if np.array_equal(lower, upper):
+            return None
+        nodes = [int(k) for k in f.getNodes()]
+        if nodes not in ([0], [1]):
+            raise ValueError(f"constraint '{f.getName()}': inequalities are supported on node 0 or node 1 "
+                             f"(ilqr.initial_state_qp), not on nodes {nodes}")
+        return nodes[0], lower[:, 0], upper[:, 0]
+
     def _set_cost(self):
         
         self._set_fun(container=self.prb.function_container.getCost(),
@@ -361,6 +379,18 @@ class SolverILQR(Solver):
                 extra_inputs = [scale]
                 extra_names = ['horizon_problem_cost_scale']
 
+            # A constraint with inequality bounds goes whole to the QP of node 0
+            # (equality rows are rows with lb = ub there).
+            if outname == 'h' and self._initial_state_qp():
+                bounds = self._inequality_bounds(f)
+                if bounds is not None:
+                    node, lower, upper = bounds
+                    ineq_function = cs.Function(fname,
+                                                [self.x, self.u] + param_list, [value],
+                                                ['x', 'u'] + [p.getName() for p in param_list], ['h'])
+                    self.ilqr.setInequalityConstraint([node], ineq_function, lower, upper)
+                    self._problem_inequality_functions[fname] = (f, ineq_function)
+                    continue
             l = cs.Function(fname,
                             [self.x, self.u] + param_list + extra_inputs, [value],
                             ['x', 'u'] + [p.getName() for p in param_list] + extra_names,
@@ -381,6 +411,13 @@ class SolverILQR(Solver):
         for function, compiled in self._problem_constraint_functions.values():
             self.ilqr.setIntermediateConstraint(function.getNodes(), compiled,
                                                NativeCompilation._targets(function))
+        for function, compiled in self._problem_inequality_functions.values():
+            bounds = self._inequality_bounds(function)
+            if bounds is None:
+                raise ValueError(f"constraint '{function.getName()}' was an inequality of the "
+                                 "QP and cannot become an equality between solves")
+            node, lower, upper = bounds
+            self.ilqr.setInequalityConstraint([node], compiled, lower, upper)
 
     def _set_param_values(self):
 

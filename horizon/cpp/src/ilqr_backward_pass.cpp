@@ -1,5 +1,7 @@
 #include "ilqr/ilqr_impl.h"
 
+#include <chrono>
+
 struct HessianIndefinite : std::runtime_error
 {
     using std::runtime_error::runtime_error;
@@ -459,6 +461,16 @@ void IterativeLQR::backward_pass_iter(int i)
     THROW_NAN(s);
     TOC(upd_value_fn_inner);
 
+    // With a fixed initial state the input of node 0 needs no feedback: its
+    // step is a QP with the hard input bounds and the inequalities of nodes 0
+    // and 1. The value function above stays the KKT one (it only sizes the
+    // initial-state multiplier); on failure the KKT step is kept.
+    if (i == 0 && _qp_solver && fixed_initial_state() &&
+        has_first_input_inequalities())
+    {
+        solve_first_input_qp(constr_feas);
+    }
+
     if (tmp.hinf.size() > 0)
     {
         // propagate infeasible constraint
@@ -511,7 +523,8 @@ void IterativeLQR::optimize_initial_state()
         dx.resize(_nx);
         _space->difference(state(0), _x_lb.col(0), dx);
         lam = -(_value[0].s + _value[0].S * dx);
-        _bound_multiplier_max = lam.cwiseAbs().maxCoeff();
+        _bound_multiplier_max =
+            std::max(_bound_multiplier_max, lam.cwiseAbs().maxCoeff());
         return;
     }
 
@@ -534,71 +547,78 @@ void IterativeLQR::optimize_initial_state()
                   << svC.maxCoeff() << "], rank = " << Csvd.rank() << "\n";
     }
 
-    // construct kkt matrix
-    TIC(construct_state_kkt);
-    Eigen::MatrixXd &K = _tmp[0].x_kkt;
-    K.resize(s.size() + h.size(), s.size() + h.size());
-    K.topLeftCorner(S.rows(), S.cols()) = S;
-    K.topRightCorner(C.cols(), C.rows()) = C.transpose();
-    K.bottomLeftCorner(C.rows(), C.cols()) = C;
-    K.bottomRightCorner(C.rows(), C.rows()).setZero();
-    TOC(construct_state_kkt);
+    // hard bounds and inequalities: QP
+    const bool solved_qp = _qp_solver && solve_initial_state_qp(S, s, C, h, dx, lam);
 
-    // residual vector
-    Eigen::VectorXd k = _tmp[0].x_k0;
-    k.resize(s.size() + h.size());
-    k << -s, -h;
-
-    THROW_NAN(K);
-    THROW_NAN(k);
-
-    // solve kkt equation
-    TIC(solve_state_kkt);
-    auto &lu = _tmp[0].x_lu;
-    auto &qr = _tmp[0].x_qr;
-    auto &ldlt = _tmp[0].x_ldlt;
-    Eigen::VectorXd &dx_lam = _tmp[0].dx_lam;
-
-    switch (_kkt_decomp_type)
+    if (!solved_qp)
     {
-    case Lu:
+        // construct kkt matrix
+        TIC(construct_state_kkt);
+        Eigen::MatrixXd &K = _tmp[0].x_kkt;
+        K.resize(s.size() + h.size(), s.size() + h.size());
+        K.topLeftCorner(S.rows(), S.cols()) = S;
+        K.topRightCorner(C.cols(), C.rows()) = C.transpose();
+        K.bottomLeftCorner(C.rows(), C.cols()) = C;
+        K.bottomRightCorner(C.rows(), C.rows()).setZero();
+        TOC(construct_state_kkt);
 
-        lu.compute(K);
-        dx_lam = lu.solve(k);
-        break;
+        // residual vector
+        Eigen::VectorXd k = _tmp[0].x_k0;
+        k.resize(s.size() + h.size());
+        k << -s, -h;
 
-    case Qr:
+        THROW_NAN(K);
+        THROW_NAN(k);
 
-        qr.compute(K);
-        dx_lam = qr.solve(k);
-        break;
+        // solve kkt equation
+        TIC(solve_state_kkt);
+        auto &lu = _tmp[0].x_lu;
+        auto &qr = _tmp[0].x_qr;
+        auto &ldlt = _tmp[0].x_ldlt;
+        Eigen::VectorXd &dx_lam = _tmp[0].dx_lam;
 
-    case Ldlt:
+        switch (_kkt_decomp_type)
+        {
+        case Lu:
 
-        ldlt.compute(K);
-        dx_lam = ldlt.solve(k);
-        break;
+            lu.compute(K);
+            dx_lam = lu.solve(k);
+            break;
 
-    default:
-        throw std::invalid_argument(
-            "kkt decomposition supports only qr, lu, or ldlt");
+        case Qr:
+
+            qr.compute(K);
+            dx_lam = qr.solve(k);
+            break;
+
+        case Ldlt:
+
+            ldlt.compute(K);
+            dx_lam = ldlt.solve(k);
+            break;
+
+        default:
+            throw std::invalid_argument(
+                "kkt decomposition supports only qr, lu, or ldlt");
+        }
+        TOC(solve_state_kkt);
+        THROW_NAN(dx_lam);
+
+        if (_log)
+        {
+            Eigen::VectorXd eigS = S.eigenvalues().real();
+            std::cout << "eig(S[" << 0 << "]) in [" << eigS.minCoeff() << ", "
+                      << eigS.maxCoeff() << "] \n";
+
+            std::cout << "state_kkt_err = "
+                      << (K * dx_lam - k).lpNorm<Eigen::Infinity>() << "\n";
+        }
+
+        // save solution
+        dx = dx_lam.head(s.size());
+        lam = dx_lam.tail(h.size());
+
     }
-    TOC(solve_state_kkt);
-    THROW_NAN(dx_lam);
-
-    if (_log)
-    {
-        Eigen::VectorXd eigS = S.eigenvalues().real();
-        std::cout << "eig(S[" << 0 << "]) in [" << eigS.minCoeff() << ", "
-                  << eigS.maxCoeff() << "] \n";
-
-        std::cout << "state_kkt_err = "
-                  << (K * dx_lam - k).lpNorm<Eigen::Infinity>() << "\n";
-    }
-
-    // save solution
-    dx = dx_lam.head(s.size());
-    lam = dx_lam.tail(h.size());
 
     // check constraints
     Eigen::MatrixXd Cinf = C;
@@ -619,6 +639,244 @@ void IterativeLQR::optimize_initial_state()
         // this will generate an infeasibility warning
         _constraint_to_go->add(Cinf.row(i), hinf.row(i));
     }
+}
+
+bool IterativeLQR::has_first_input_inequalities() const
+{
+    if (_inequality[0]->is_valid() || _inequality[1]->is_valid())
+    {
+        return true;
+    }
+    for (int j = 0; j < _nu; ++j)
+    {
+        if (_u_lb(j, 0) < _u_ub(j, 0) &&
+            (std::isfinite(_u_lb(j, 0)) || std::isfinite(_u_ub(j, 0))))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void IterativeLQR::inequality_rows(const Eigen::MatrixXd &Mx,
+                                   const Eigen::VectorXd &mx,
+                                   const Eigen::MatrixXd &Mu,
+                                   const Eigen::VectorXd &mu,
+                                   const Eigen::MatrixXd &M1,
+                                   const Eigen::VectorXd &m1,
+                                   Eigen::MatrixXd &A, Eigen::VectorXd &lo,
+                                   Eigen::VectorXd &up)
+{
+    const int nz = Mu.cols();
+    const auto u0 = input(0);
+    std::vector<int> bounded;
+    for (int j = 0; j < _nu; ++j)
+    {
+        if (_u_lb(j, 0) < _u_ub(j, 0) &&
+            (std::isfinite(_u_lb(j, 0)) || std::isfinite(_u_ub(j, 0))))
+        {
+            bounded.push_back(j);
+        }
+    }
+    auto &ineq0 = *_inequality[0];
+    auto &ineq1 = *_inequality[1];
+    const int n0 = ineq0.is_valid() ? ineq0.size() : 0;
+    const int n1 = ineq1.is_valid() ? ineq1.size() : 0;
+    const int nb = bounded.size();
+    A.resize(nb + n0 + n1, nz);
+    lo.resize(A.rows());
+    up.resize(A.rows());
+
+    // input bounds: lb <= u0 + du0 <= ub
+    for (int r = 0; r < nb; ++r)
+    {
+        const int j = bounded[r];
+        A.row(r) = Mu.row(j);
+        lo[r] = _u_lb(j, 0) - u0(j) - mu(j);
+        up[r] = _u_ub(j, 0) - u0(j) - mu(j);
+    }
+    // node 0: lb <= h0 + C0 dx0 + D0 du0 <= ub
+    if (n0 > 0)
+    {
+        ineq0.linearize(state(0), u0, 0);
+        A.middleRows(nb, n0).noalias() = ineq0.C() * Mx;
+        A.middleRows(nb, n0).noalias() += ineq0.D() * Mu;
+        const Eigen::VectorXd offset = ineq0.h() + ineq0.C() * mx + ineq0.D() * mu;
+        lo.segment(nb, n0) = _ineq_lb[0] - offset;
+        up.segment(nb, n0) = _ineq_ub[0] - offset;
+    }
+    // node 1: lb <= h1 + C1 dx1 <= ub (its input is not a QP variable: node
+    // 1's own policy reacts to dx1, so input terms of node 1 are left out)
+    if (n1 > 0)
+    {
+        ineq1.linearize(state(1), input(std::min(1, _N - 1)), 1);
+        A.bottomRows(n1).noalias() = ineq1.C() * M1;
+        const Eigen::VectorXd offset = ineq1.h() + ineq1.C() * m1;
+        lo.tail(n1) = _ineq_lb[1] - offset;
+        up.tail(n1) = _ineq_ub[1] - offset;
+    }
+}
+
+bool IterativeLQR::run_qp(const ilqr::QpProblem &qp, int neq,
+                          ilqr::QpResult &res)
+{
+    const auto started = std::chrono::steady_clock::now();
+    try
+    {
+        res = _qp_solver->solve(qp);
+    }
+    catch (const std::exception &e)
+    {
+        res.solved = false;
+        res.status = e.what();
+    }
+    _qp_info.seconds += std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - started)
+                            .count();
+    ++_qp_info.calls;
+    _qp_info.iterations += res.iterations;
+    _qp_info.last_status = res.status;
+    _qp_info.rows = qp.A.rows();
+    if (!res.solved || !res.x.allFinite() || !res.y.allFinite())
+    {
+        ++_qp_info.failures;
+        if (_verbose)
+        {
+            std::cout << "QP (" << _qp_info.backend << ") failed: " << res.status
+                      << "; falling back to the equality-constrained step\n";
+        }
+        _qp_solver->reset();
+        return false;
+    }
+    // Bound and inequality multipliers size the merit's constraint weight
+    // (mu_c), which also weighs the inequality violation.
+    int active = 0;
+    for (int i = neq; i < qp.A.rows(); ++i)
+    {
+        active += std::abs(res.y[i]) > 1e-8;
+        _bound_multiplier_max =
+            std::max(_bound_multiplier_max, std::abs(res.y[i]));
+    }
+    _qp_info.active_rows = active;
+    return true;
+}
+
+bool IterativeLQR::solve_initial_state_qp(const Eigen::MatrixXd &S,
+                                          const Eigen::VectorXd &s,
+                                          const Eigen::MatrixXd &C,
+                                          const Eigen::VectorXd &h,
+                                          Eigen::VectorXd &dx,
+                                          Eigen::VectorXd &lam)
+{
+    TIC(solve_state_qp);
+    const auto x0 = state(0);
+    const int nx = _nx, neq = C.rows();
+
+    // Rows: equalities from the constraints to go, then the finite state
+    // bounds (retracted: lb <= x (+) dx <= ub linearized in the tangent
+    // space), then the inequalities: du0 = Lu dx + lu and dx1 = A dx + B du0
+    // + d follow from the policy of node 0.
+    std::vector<int> bounded;
+    for (int j = 0; j < _ns; ++j)
+    {
+        if (_x_lb(j, 0) < _x_ub(j, 0) &&
+            (std::isfinite(_x_lb(j, 0)) || std::isfinite(_x_ub(j, 0))))
+        {
+            bounded.push_back(j);
+        }
+    }
+    const int nb = bounded.size();
+    const auto &res0 = _bp_res[0];
+    const auto &dyn = _dyn[0];
+    Eigen::MatrixXd Aineq;
+    Eigen::VectorXd lineq, uineq;
+    inequality_rows(Eigen::MatrixXd::Identity(nx, nx), Eigen::VectorXd::Zero(nx),
+                    res0.Lu, res0.lu, dyn.A() + dyn.B() * res0.Lu,
+                    dyn.B() * res0.lu + dyn.d, Aineq, lineq, uineq);
+    const int nineq = Aineq.rows();
+
+    ilqr::QpProblem qp;
+    qp.H = S;
+    qp.H = 0.5 * (qp.H + qp.H.transpose().eval());
+    qp.H.diagonal().array() += _qp_regularization;
+    qp.g = s;
+    qp.A.resize(neq + nb + nineq, nx);
+    qp.l.resize(neq + nb + nineq);
+    qp.u.resize(neq + nb + nineq);
+    qp.A.topRows(neq) = C;
+    qp.l.head(neq) = -h;
+    qp.u.head(neq) = -h;
+    if (nb > 0)
+    {
+        const ilqr::StageGeometry geometry(
+            *_space, x0, _evaluation_contexts[0]->geometry.get());
+        const Eigen::MatrixXd R = geometry.retraction();
+        for (int r = 0; r < nb; ++r)
+        {
+            const int j = bounded[r];
+            qp.A.row(neq + r) = R.row(j);
+            qp.l[neq + r] = _x_lb(j, 0) - x0(j);
+            qp.u[neq + r] = _x_ub(j, 0) - x0(j);
+        }
+    }
+    qp.A.bottomRows(nineq) = Aineq;
+    qp.l.tail(nineq) = lineq;
+    qp.u.tail(nineq) = uineq;
+
+    ilqr::QpResult res;
+    if (!run_qp(qp, neq, res))
+    {
+        return false;
+    }
+    dx = res.x;
+    lam = res.y.head(neq);
+    return true;
+}
+
+bool IterativeLQR::solve_first_input_qp(const FeasibleConstraint &constr)
+{
+    TIC(solve_input_qp);
+    auto &tmp = _tmp[0];
+    auto &res0 = _bp_res[0];
+    const auto &dyn = _dyn[0];
+    const int nc = constr.h.size();
+
+    // the (fixed) initial-state step, as optimize_initial_state computes it
+    Eigen::VectorXd dx0(_nx);
+    _space->difference(state(0), _x_lb.col(0), dx0);
+
+    Eigen::MatrixXd Aineq;
+    Eigen::VectorXd lineq, uineq;
+    inequality_rows(Eigen::MatrixXd::Zero(_nx, _nu), dx0,
+                    Eigen::MatrixXd::Identity(_nu, _nu),
+                    Eigen::VectorXd::Zero(_nu), dyn.B(),
+                    dyn.A() * dx0 + dyn.d, Aineq, lineq, uineq);
+    const int nineq = Aineq.rows();
+
+    ilqr::QpProblem qp;
+    qp.H = 0.5 * (tmp.Huu + tmp.Huu.transpose());
+    qp.H.diagonal().array() += _qp_regularization;
+    qp.g = tmp.hu + tmp.Hux * dx0;
+    qp.A.resize(nc + nineq, _nu);
+    qp.l.resize(nc + nineq);
+    qp.u.resize(nc + nineq);
+    qp.A.topRows(nc) = constr.D;
+    qp.l.head(nc) = -(constr.h + constr.C * dx0);
+    qp.u.head(nc) = qp.l.head(nc);
+    qp.A.bottomRows(nineq) = Aineq;
+    qp.l.tail(nineq) = lineq;
+    qp.u.tail(nineq) = uineq;
+
+    ilqr::QpResult res;
+    if (!run_qp(qp, nc, res))
+    {
+        return false;
+    }
+    // du0 = Lu dx0 + lu and the equality multipliers glam + Gx dx0 are the
+    // QP's (the KKT system has the QP's sign convention).
+    res0.lu = res.x - res0.Lu * dx0;
+    res0.glam = res.y.head(nc) - res0.Gx * dx0;
+    return true;
 }
 
 void IterativeLQR::add_bound_constraint(int k)

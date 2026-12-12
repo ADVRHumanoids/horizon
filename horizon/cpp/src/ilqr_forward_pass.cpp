@@ -262,6 +262,30 @@ double IterativeLQR::compute_bound_penalty(const Eigen::MatrixXd &xtrj,
     return res;
 }
 
+double IterativeLQR::compute_inequality_violation(const Eigen::MatrixXd &xtrj,
+                                                  const Eigen::MatrixXd &utrj)
+{
+    double violation = 0;
+    for (int node = 0; node < 2; ++node)
+    {
+        auto &ineq = *_inequality[node];
+        if (!ineq.is_valid())
+        {
+            continue;
+        }
+        // node 1 is the final node when N = 1: its input is not used
+        ineq.evaluate(xtrj.col(node), utrj.col(std::min(node, _N - 1)), node);
+        const auto g = ineq.h();
+        for (auto &item : ineq.items)
+        {
+            _constr_values[item->getName()].col(node) = item->h();
+        }
+        violation += (_ineq_lb[node] - g).cwiseMax(0.0).sum() +
+            (g - _ineq_ub[node]).cwiseMax(0.0).sum();
+    }
+    return violation;
+}
+
 double IterativeLQR::compute_constr(const Eigen::MatrixXd &xtrj,
                                     const Eigen::MatrixXd &utrj)
 {
@@ -294,6 +318,9 @@ double IterativeLQR::compute_constr(const Eigen::MatrixXd &xtrj,
             _constr_values[it->getName()].col(i) = it->h();
         }
     }
+
+    // inequalities of nodes 0 and 1 (hard rows of the QP)
+    constr += compute_inequality_violation(xtrj, utrj) / _N;
 
     // state and input equality constraint violation
     for (int k = 0; k <= _N; ++k)

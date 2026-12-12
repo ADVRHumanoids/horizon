@@ -11,6 +11,8 @@ void bindIlqrPinocchio(py::module_ &m);
 
 PYBIND11_MODULE(pyilqr, m)
 {
+    m.def("availableQpSolvers", &horizon::ilqr::availableQpSolvers,
+          "QP backends for ilqr.initial_state_qp compiled into this module");
     bindIlqrFunctions(m);
     bindIlqrCollision(m);
 #ifdef HORIZON_WITH_PINOCCHIO
@@ -126,6 +128,33 @@ PYBIND11_MODULE(pyilqr, m)
         .def("setIntermediateResidual", set_residual_wrapper_single)
         .def("setIntermediateConstraint", set_inter_constraint_wrapper_single,
              py::arg("indices"), py::arg("h"), py::arg("target") = py::list())
+        .def("setInequalityConstraint", set_inequality_constraint_wrapper,
+             py::arg("indices"), py::arg("h"), py::arg("lb"), py::arg("ub"))
+        .def("setInequalityConstraint",
+             py::overload_cast<std::vector<int>, const horizon::ilqr::FunctionManager &,
+                               const std::string &, const Eigen::VectorXd &,
+                               const Eigen::VectorXd &>(
+                 &IterativeLQR::setInequalityConstraint),
+             py::arg("indices"), py::arg("manager"), py::arg("name"),
+             py::arg("lb"), py::arg("ub"))
+        .def("setStateRegularization", &IterativeLQR::setStateRegularization,
+             py::arg("value"))
+        .def("getStateRegularization", &IterativeLQR::stateRegularization)
+        .def("getInitialStateQpInfo",
+             [](const IterativeLQR &solver)
+             {
+                 const auto &info = solver.initialStateQpInfo();
+                 py::dict d;
+                 d["backend"] = info.backend;
+                 d["calls"] = info.calls;
+                 d["failures"] = info.failures;
+                 d["iterations"] = info.iterations;
+                 d["rows"] = info.rows;
+                 d["active_rows"] = info.active_rows;
+                 d["seconds"] = info.seconds;
+                 d["last_status"] = info.last_status;
+                 return d;
+             })
         .def("setFinalCost", set_final_cost_wrapper)
         .def("setFinalConstraint", set_final_constraint_wrapper)
         .def("setStateBounds", &IterativeLQR::setStateBounds)

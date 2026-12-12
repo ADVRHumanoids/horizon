@@ -35,6 +35,12 @@ foreach(test_name testCasadiUtils testQr testIlqr testIlqrGlobalization testIlqr
 endforeach()
 
 
+if(HORIZON_WITH_QP)
+    add_executable(testQpSolvers testQpSolvers.cpp)
+    target_link_libraries(testQpSolvers PRIVATE ilqr GTest::gtest_main)
+    add_test(NAME testQpSolvers COMMAND testQpSolvers)
+endif()
+
 if(HORIZON_WITH_PINOCCHIO)
     add_executable(profileNativeDynamics profileNativeDynamics.cpp)
     target_link_libraries(profileNativeDynamics PRIVATE ilqr)

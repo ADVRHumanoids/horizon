@@ -80,8 +80,9 @@ class NativeCompilation:
             exact = not is_constraint and supported and (exact_all or name in exact_names)
             self._register(name, expression, cost=not is_constraint, exact=exact)
             self.terms.append((fun, is_constraint))
-            if is_constraint:
-                self._targets(fun)
+            if is_constraint and not (initial_state_qp_enabled(options)
+                                      and not np.array_equal(*self._bounds(fun))):
+                self._targets(fun)  # equalities only, unless the initial-state QP takes inequalities
         unknown = exact_names - residual_names
         if unknown:
             raise ValueError(f"exact_residual_hessian: {sorted(unknown)} are not native residual costs")
@@ -123,21 +124,36 @@ class NativeCompilation:
         self.manager.addExpression(name, inputs, replace(expression), exact_hessian=exact)
 
     @staticmethod
-    def _targets(fun):
+    def _bounds(fun):
+        """Lower and upper bounds of fun, one column per node of fun."""
         lower, upper = fun.getLowerBounds(), fun.getUpperBounds()
         nodes = fun.getNodes()
         if lower.shape[1] != len(nodes):
             feasible = np.flatnonzero(fun._getFeasNodes()).tolist()
             columns = [feasible.index(node) for node in nodes]
             lower, upper = lower[:, columns], upper[:, columns]
+        return lower, upper
+
+    @staticmethod
+    def _targets(fun):
+        lower, upper = NativeCompilation._bounds(fun)
         if not np.array_equal(lower, upper) or not np.all(np.isfinite(lower)):
             raise ValueError(f'iLQR supports equality function constraints; "{fun.getName()}" has inequalities. Use IPOPT for hard bounded native constraints.')
         return [lower[:, k] for k in range(lower.shape[1])]
 
+    def _attach_constraint(self, solver, fun):
+        # Inequalities (ilqr.initial_state_qp) go whole to the QP of node 0.
+        bounds = solver._inequality_bounds(fun) if solver._initial_state_qp() else None
+        if bounds is not None:
+            node, lower, upper = bounds
+            solver.ilqr.setInequalityConstraint([node], self.manager, fun.getName(), lower, upper)
+        else:
+            solver.ilqr.setConstraint(fun.getNodes(), self.manager, fun.getName(), self._targets(fun))
+
     def attach(self, solver):
         for fun, constraint in self.terms:
             if constraint:
-                solver.ilqr.setConstraint(fun.getNodes(), self.manager, fun.getName(), self._targets(fun))
+                self._attach_constraint(solver, fun)
             else:
                 solver.ilqr.setResidual(fun.getNodes(), self.manager, fun.getName())
         if self.has_cost:
@@ -146,7 +162,12 @@ class NativeCompilation:
     def refresh_constraints(self, solver):
         for fun, constraint in self.terms:
             if constraint:
-                solver.ilqr.setConstraint(fun.getNodes(), self.manager, fun.getName(), self._targets(fun))
+                self._attach_constraint(solver, fun)
+
+
+def initial_state_qp_enabled(options):
+    """True when ilqr.initial_state_qp names a backend (inequalities allowed on nodes 0 and 1)."""
+    return options.get("ilqr.initial_state_qp", "") not in ("", "none", None)
 
 
 def exact_residual_selection(value):

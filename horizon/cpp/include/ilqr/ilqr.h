@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
+#include <array>
 #include <atomic>
 #include <casadi/casadi.hpp>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include "function.h"
 #include "horizon/profiling.h"
 #include "iterate_filter.h"
+#include "qp_solver.h"
 #include "state_space.h"
 
 namespace horizon
@@ -217,6 +219,59 @@ class IterativeLQR
                            std::vector<Eigen::VectorXd>());
 
     void setFinalConstraint(const casadi::Function &final_constraint);
+
+    /**
+     * @brief set an inequality constraint lb <= h(x, u, p) <= ub on node 0
+     * or node 1 (indices {0} or {1}). Inequalities are rows of a QP (option
+     * "ilqr.initial_state_qp" names its backend): with a free initial state
+     * the QP is over dx0, and du0, dx1 follow from the policy of node 0;
+     * with a fixed initial state it is over du0 (the first input), and dx1
+     * follows from the dynamics. The finite input bounds of node 0 are QP
+     * rows as well. The problem's equality constraints, costs and bounds are
+     * unchanged. Inequalities enter the line search as an L1 violation like
+     * the equalities do.
+     */
+    void setInequalityConstraint(std::vector<int> indices,
+                                 const casadi::Function &constraint,
+                                 const Eigen::VectorXd &lb,
+                                 const Eigen::VectorXd &ub);
+
+    /** The same for a managed (native) function of the manager. */
+    void setInequalityConstraint(std::vector<int> indices,
+                                 const ilqr::FunctionManager &manager,
+                                 const std::string &name,
+                                 const Eigen::VectorXd &lb,
+                                 const Eigen::VectorXd &ub);
+
+    /** Accumulated over the iterations of the last solve(). */
+    struct InitialStateQpInfo
+    {
+        std::string backend;      // empty: the KKT solve of equalities
+        int calls = 0;            // QPs solved (successfully or not)
+        int failures = 0;         // QPs not solved: that step fell back to the KKT solve
+        int iterations = 0;       // backend iterations, summed
+        int rows = 0;             // constraint rows of the last QP
+        int active_rows = 0;      // inequality rows binding at its solution
+        double seconds = 0;       // time in the backend, summed
+        std::string last_status;
+    };
+    const InitialStateQpInfo &initialStateQpInfo() const
+    {
+        return _qp_info;
+    }
+
+    /**
+     * @brief Set the state-Hessian regularization at run time, as the options
+     * ilqr.hxx_reg and ilqr.hxx_reg_base do at construction: the current value,
+     * its floor (it still grows on rejected steps and shrinks back to the
+     * floor) and the value real-time iterations restart from. Non-negative.
+     */
+    void setStateRegularization(double value);
+    /// The current, adaptive state-Hessian regularization.
+    double stateRegularization() const
+    {
+        return _hxx_reg;
+    }
 
     void setIndices(const std::string &f_name, const std::vector<int> &indices);
 
@@ -421,6 +476,54 @@ class IterativeLQR
 
     void optimize_initial_state();
 
+    // Initial-state step as a QP over dx with the hard bounds and
+    // inequalities of node 0; false (and nothing written) if the backend
+    // does not solve it.
+    bool solve_initial_state_qp(const Eigen::MatrixXd &S,
+                                const Eigen::VectorXd &s,
+                                const Eigen::MatrixXd &C,
+                                const Eigen::VectorXd &h, Eigen::VectorXd &dx,
+                                Eigen::VectorXd &lam);
+
+    // With a fixed initial state: the step of node 0's input as a QP over
+    // du0 with node 0's feasible equalities, input bounds and the
+    // inequalities of nodes 0 and 1. On success it rewrites lu and glam of
+    // node 0, so that Lu dx0 + lu is the QP solution.
+    bool solve_first_input_qp(const FeasibleConstraint &constr);
+
+    // True if node 0 has finite input bounds or inequalities exist (the
+    // fixed-initial-state input QP has something to do).
+    bool has_first_input_inequalities() const;
+
+    // Inequality rows lo <= A z <= up of the QP over z, given the affine
+    // maps dx0 = Mx z + mx, du0 = Mu z + mu, dx1 = M1 z + m1: the input
+    // bounds of node 0, then the inequalities of node 0 and of node 1.
+    void inequality_rows(const Eigen::MatrixXd &Mx, const Eigen::VectorXd &mx,
+                         const Eigen::MatrixXd &Mu, const Eigen::VectorXd &mu,
+                         const Eigen::MatrixXd &M1, const Eigen::VectorXd &m1,
+                         Eigen::MatrixXd &A, Eigen::VectorXd &lo,
+                         Eigen::VectorXd &up);
+
+    // Runs the backend and keeps the statistics; the first neq rows are
+    // equalities. False if the backend does not solve the QP.
+    bool run_qp(const ilqr::QpProblem &qp, int neq, ilqr::QpResult &res);
+
+    // A constraint evaluator with its derivative functions and parameters.
+    std::shared_ptr<ConstraintEntity>
+    make_constraint_entity(const casadi::Function &constraint);
+    std::shared_ptr<ConstraintEntity>
+    make_managed_constraint_entity(const ilqr::FunctionManager &manager,
+                                   const std::string &name);
+    void registerInequality(const std::string &name,
+                            std::shared_ptr<ConstraintEntity> entity,
+                            std::vector<int> indices,
+                            const Eigen::VectorXd &lb,
+                            const Eigen::VectorXd &ub);
+
+    // L1 violation of the inequalities of nodes 0 and 1.
+    double compute_inequality_violation(const Eigen::MatrixXd &xtrj,
+                                        const Eigen::MatrixXd &utrj);
+
     // Returns false when the limit is reached in RTI mode (where it restarts
     // the regularization instead of throwing).
     bool increase_regularization();
@@ -579,6 +682,22 @@ class IterativeLQR
     ParameterMapPtr _param_map;
     CostPtrMap _cost_map;
     ConstraintPtrMap _constr_map;
+
+    // Inequalities of nodes 0 and 1, rows of the initial-state or the
+    // first-input QP.
+    struct InequalityEntry
+    {
+        std::shared_ptr<ConstraintEntity> entity;
+        Eigen::VectorXd lb, ub;
+        int node = 0;
+    };
+    std::map<std::string, InequalityEntry> _ineq_map;
+    // per node (0 and 1), built by updateIndices; bounds stacked like the rows
+    std::array<std::unique_ptr<Constraint>, 2> _inequality;
+    std::array<Eigen::VectorXd, 2> _ineq_lb, _ineq_ub;
+    std::unique_ptr<ilqr::QpSolver> _qp_solver;
+    double _qp_regularization = 1e-9;
+    InitialStateQpInfo _qp_info;
 
     std::vector<std::shared_ptr<BoundAuglagCostEntity>> _auglag_cost;
     std::vector<IntermediateCost> _cost;

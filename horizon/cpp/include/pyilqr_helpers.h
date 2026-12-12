@@ -63,4 +63,11 @@ auto set_inter_constraint_wrapper_single(IterativeLQR &self, std::vector<int> k,
     self.setConstraint(k, to_cpp(f), tgt);
 }
 
+auto set_inequality_constraint_wrapper(IterativeLQR &self, std::vector<int> k,
+                                       py::object f, Eigen::VectorXd lb,
+                                       Eigen::VectorXd ub)
+{
+    self.setInequalityConstraint(k, to_cpp(f), lb, ub);
+}
+
 #endif // PYILQR_HELPERS_H

@@ -41,6 +41,25 @@ def reference_qp(N, dt, initial, goal_node, goal, weights, active):
 
 
 class HorizonPythonInterop(unittest.TestCase):
+    def test_state_regularization_is_settable_at_run_time(self):
+        problem = Problem(2)
+        x = problem.createStateVariable("x", 1)
+        u = problem.createInputVariable("u", 1)
+        problem.setDynamics(u)
+        problem.setDt(1.)
+        problem.setInitialState([0.])
+        problem.createIntermediateCost("effort", u*u)
+        problem.createFinalCost("target", (x-1)**2)
+        solver = Solver.make_solver("ilqr", problem, {"ilqr.hxx_reg": 0.})
+        self.assertEqual(solver.ilqr.getStateRegularization(), 0.)
+        solver.ilqr.setStateRegularization(5.)
+        self.assertEqual(solver.ilqr.getStateRegularization(), 5.)
+        solver.set_iteration_callback(lambda _: True)
+        solver.solve()
+        self.assertGreaterEqual(solver.ilqr.getStateRegularization(), 5.)  # the floor holds
+        with self.assertRaises(ValueError):
+            solver.ilqr.setStateRegularization(-1.)
+
     def test_augmented_state_and_control_bounds(self):
         for control_upper, expected in ((.25, .25), (.8, .4)):
             with self.subTest(control_upper=control_upper):

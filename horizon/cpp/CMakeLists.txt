@@ -20,6 +20,7 @@ option(HORIZON_BUILD_EXAMPLES "Build standalone solver examples" ON)
 option(HORIZON_TEST_PINOCCHIO "Build optional native Pinocchio integration tests" OFF)
 option(HORIZON_TEST_SPOT "Build native Spot contact tests and profiling benchmark" OFF)
 option(HORIZON_WITH_PINOCCHIO "Build native Pinocchio kinematics and collision adapters" OFF)
+option(HORIZON_WITH_QP "Fetch and build the OSQP, ProxQP and DAQP backends for the iLQR initial-state QP (needs network at configure time)" OFF)
 option(HORIZON_WITH_OPENVDB "Build OpenVDB distance-field support and mesh converter" OFF)
 option(HORIZON_WITH_KOKKOS "Build Kokkos collision batches across shooting nodes" OFF)
 option(HORIZON_BENCH_KOKKOS_KERNELS "Build optional collision accumulation library comparison" OFF)
@@ -103,7 +104,16 @@ add_library(ilqr STATIC
     src/collision.cpp
     src/collision_clearance.cpp
     src/collision_model_io.cpp
+    src/ilqr_qp_solver.cpp
+    src/ilqr_qp_osqp.cpp
+    src/ilqr_qp_daqp.cpp
+    src/ilqr_qp_proxqp.cpp
 )
+
+if(HORIZON_WITH_QP)
+    include(cmake/HorizonQp.cmake)
+    target_link_libraries(ilqr horizon_qp)
+endif()
 
 if(HORIZON_WITH_PINOCCHIO)
     find_package(pinocchio REQUIRED)
@@ -210,7 +220,7 @@ if(BUILD_TESTING)
     add_test(NAME pythonIlqrInterop COMMAND ${CMAKE_COMMAND} -E env
         "HORIZON_PYILQR_EXTENSION=$<TARGET_FILE:pyilqr>"
         "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1" "MPLBACKEND=Agg"
-        "${horizon_test_python}" -m unittest horizon.tests.test_ilqr_python_interop horizon.tests.test_native_model horizon.tests.test_native_frame_kinematics horizon.tests.test_native_robot horizon.tests.test_native_problem horizon.tests.test_collision_helpers -v)
+        "${horizon_test_python}" -m unittest horizon.tests.test_ilqr_python_interop horizon.tests.test_ilqr_initial_state_qp horizon.tests.test_native_model horizon.tests.test_native_frame_kinematics horizon.tests.test_native_robot horizon.tests.test_native_problem horizon.tests.test_collision_helpers -v)
     set_tests_properties(pythonIlqrInterop PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." LABELS "python;ilqr" TIMEOUT 120)
 endif()

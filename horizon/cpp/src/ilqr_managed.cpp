@@ -551,18 +551,11 @@ void IterativeLQR::setManagedCost(std::vector<int> indices,
     updateIndices();
 }
 
-void IterativeLQR::setConstraint(std::vector<int> indices,
-                                 const ilqr::FunctionManager &manager,
-                                 const std::string &name,
-                                 std::vector<Eigen::VectorXd> targets)
+std::shared_ptr<IterativeLQR::ConstraintEntity>
+IterativeLQR::make_managed_constraint_entity(
+    const ilqr::FunctionManager &manager, const std::string &name)
 {
-    validateIndices(indices);
     const auto &spec = manager.at(name);
-    if (!targets.empty() && targets.size() != indices.size())
-    {
-        throw std::invalid_argument(
-            "one constraint target is required per node");
-    }
     auto c = std::make_shared<ConstraintEntity>();
     c->native = std::make_shared<FunctionWorkspace>(spec, _ns, _nu);
     auto compiled =
@@ -578,9 +571,27 @@ void IterativeLQR::setConstraint(std::vector<int> indices,
     c->name = name;
     c->nativeC.setZero(spec.function->outputSize(), _ns);
     c->nativeD.setZero(spec.function->outputSize(), _nu);
-    c->indices = indices;
     // Initialize default target through the same checked public operation.
     c->setTargetValue(Eigen::VectorXd::Zero(spec.function->outputSize()));
+    add_param_to_map(spec);
+    c->param = _param_map;
+    return c;
+}
+
+void IterativeLQR::setConstraint(std::vector<int> indices,
+                                 const ilqr::FunctionManager &manager,
+                                 const std::string &name,
+                                 std::vector<Eigen::VectorXd> targets)
+{
+    validateIndices(indices);
+    const auto &spec = manager.at(name);
+    if (!targets.empty() && targets.size() != indices.size())
+    {
+        throw std::invalid_argument(
+            "one constraint target is required per node");
+    }
+    auto c = make_managed_constraint_entity(manager, name);
+    c->indices = indices;
     for (size_t i = 0; i < targets.size(); ++i)
     {
         if (targets[i].size() != spec.function->outputSize() ||
@@ -591,12 +602,19 @@ void IterativeLQR::setConstraint(std::vector<int> indices,
         }
         c->targets[indices[i]] = targets[i];
     }
-    add_param_to_map(spec);
-    c->param = _param_map;
     _constr_map[name] = c;
     _constr_values[name].setConstant(spec.function->outputSize(), _N + 1,
                                      std::numeric_limits<double>::quiet_NaN());
     updateIndices();
+}
+
+void IterativeLQR::setInequalityConstraint(
+    std::vector<int> indices, const ilqr::FunctionManager &manager,
+    const std::string &name, const Eigen::VectorXd &lb,
+    const Eigen::VectorXd &ub)
+{
+    registerInequality(name, make_managed_constraint_entity(manager, name),
+                       std::move(indices), lb, ub);
 }
 
 IterativeLQR::ManagedCostEntity::ManagedCostEntity(
