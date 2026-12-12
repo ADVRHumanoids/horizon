@@ -154,6 +154,116 @@ against 1068, 2025 and 2125 (six failures) with global weights, the
 correction and no regularization. A fixed `ilqr.huu_reg = 0.001/N` helped at
 N <= 100 but slowed some N >= 150 solves several times.
 
+## Initial-state QP and node-0 inequalities
+
+When node 0 is free (unequal bounds), iLQR's backward pass ends with an
+optimization of the initial state: it minimizes the value function
+`1/2 dx'S dx + s'dx` subject to the equality constraints propagated to node 0.
+By default that step is a KKT solve, so it supports equalities only, and
+state bounds are a penalty (or augmented Lagrangian) in the cost.
+
+`ilqr.initial_state_qp = "osqp" | "proxqp" | "daqp"` solves the step as a
+convex QP instead. The QP adds two kinds of hard rows: the finite state
+bounds of node 0, linearized through the retraction, and the inequality
+constraints `lb <= h(x0) <= ub` registered with `setInequalityConstraint`
+(node 0, or node 1: see the first-input QP below). The inequality violation enters the line search as an L1 term,
+weighted by the largest bound or inequality multiplier. If the backend does
+not solve the QP, for example when the linearized rows are inconsistent, that
+iteration falls back to the KKT step and the failure is counted.
+`getInitialStateQpInfo()` reports calls, failures, backend iterations and
+time for the last `solve()`. Other options:
+`ilqr.initial_state_qp_tolerance` (per backend: 1e-9 for DAQP; 1e-3 for
+OSQP, whose polishing returns the exact solution, with a tight second ADMM
+run if polishing fails; 1e-6 for ProxQP, its reliable floor on these QPs),
+`ilqr.initial_state_qp_max_iter` (per backend: 10000; for ProxQP 50 outer
+iterations of at most 300 inner ones) and
+`ilqr.initial_state_qp_regularization` (1e-9, added to the diagonal of `S`).
+
+From Python, a Horizon constraint with `lb < ub` rows on node 0 or 1 goes, as a
+whole, to the QP when the option is set, both through CasADi and through
+native compilation. Equality rows inside it become `lb = ub` rows of the QP.
+Without the option, iLQR still accepts equalities only.
+
+The backends are fetched at pinned tags and linked statically with
+`-DHORIZON_WITH_QP=ON` (network access at configure time):
+
+| backend | method | license | warm start |
+|---|---|---|---|
+| OSQP 1.0.0 | ADMM + polishing, sparse LDL' (dense pattern here) | Apache-2.0 | previous primal-dual iterate |
+| ProxQP (proxsuite 0.7.2) | proximal augmented Lagrangian, dense | BSD-2 | none: from the previous step's result some steps took 700-30000 iterations instead of ~20 |
+| DAQP 0.7.2 | dual active set on the LDP form, dense | MIT | previous working set (hot start) |
+
+`testQpSolvers` checks every backend against the KKT conditions and checks
+warm-started sequences against cold solves.
+[single_node_ik.py](../examples/native/single_node_ik.py) uses the
+step as a whole IK solver: offline, and as closed-loop real-time IK.
+[qp_comparison.py](../examples/native/qp_comparison.py) compares the
+backends on the reaching benchmark's scenes.
+
+On those scenes (Kyon, 11 cases; "hard": joint limits, clearances and the
+CoM margin as QP rows, about 30 variables and 390 rows) DAQP is the
+backend to use. Offline, with up to 20 random restarts, hard + DAQP
+solves all 11 cases (median 123 ms). It takes about 0.26 ms and 14
+iterations per QP, 7% of the solve. ProxQP also solves all 11 but needs
+2.7 ms per QP, 44% of the solve. OSQP solves 10 (it misses the
+least-squares reach of the unreachable target) and needs 37 ms per QP,
+92% of the solve. Online (one iteration per 20 ms tick), DAQP's median
+tick is 3.3 ms, against 4.9 ms for OSQP, whose worst tick is 451 ms.
+
+Single-node IK is local. From the start pose it stops against the
+obstacle in `pillar` and `under_bar` (22.7 and 14.0 cm from the target,
+clearances at their margins), although a solution exists: seeded from a
+third of the way along the trajectory solver's path, both solve.
+`single_node_ik.py offline --restarts K` then retries from random arm
+configurations without self-collision. Both cases are solved for 10 of
+10 random seeds (hard + DAQP: 2 to 8 attempts, median 2 for pillar and
+3 for under_bar). From interpenetrating arms the
+linearized clearances often admit no step at all (DAQP reports the QP
+infeasible), so such seeds are rejected. Online IK cannot restart and
+stays stuck in both cases.
+
+ProxQP 0.7.2 is fragile on these QPs. Built with FMA, some of them end
+in NaN, and the same QP can take 10 or 460 iterations depending on
+rounding alone. The wrapper therefore caps its iterations and treats
+non-finite results as failures.
+
+### Fixed initial state: the first-input QP
+
+With a fixed initial state, dx0 is known, so the input of node 0 needs no
+feedback law, and its step can be a QP. When a backend is set and node 0
+has finite input bounds (lb < ub) or inequalities exist, the backward pass
+solves, at node 0,
+
+    min_du  1/2 du' Huu du + (hu + Hux dx0)' du
+    s.t.    node 0's feasible equalities     D du = -(C dx0 + h)
+            input bounds of node 0           lb - u0 <= du <= ub - u0
+            inequalities of node 0           lb <= h0 + C0 dx0 + D0 du <= ub
+            inequalities of node 1           lb <= h1 + C1 (A dx0 + B du + d) <= ub
+
+The QP takes the place of the KKT solve's feedforward term (`lu`, and the
+equality multipliers). The value function stays the KKT one, and a failed
+QP keeps the KKT step. The QP is exact for any horizon length: node 1's
+inequalities restrict dx1, and the later nodes' policy still reacts to it.
+Only node 0's input bounds are hard; the input bounds of later nodes stay
+penalties.
+
+Inequalities may be registered on node 0 or node 1 (`indices` {0} or {1}).
+The free-initial-state QP over dx0 maps them through node 0's policy:
+du0 = Lu dx0 + lu and dx1 = A dx0 + B du0 + d.
+
+This gives velocity IK with hard limits. With q0 the current
+configuration (fixed), input v and q1 = q0 (+) v dt, the joint velocity
+limits are input bounds. The joint limits, clearances and CoM margin are
+node-1 inequalities. With an input a and state (q, v), acceleration limits
+work the same way.
+`single_node_ik.py online --control velocity` and
+`interactive_ik.py --control velocity` do the first one. On the
+reaching scenes (hard + DAQP, 10 ms tick, 1 rad/s limit), the median tick
+is 2.3 ms, with no QP failures. The velocity limit and joint limits hold
+to round-off, and 7 of 11 cases track the moving target (6 for the
+position IK). Without a backend the velocity bound is only a penalty: at
+a 0.3 rad/s limit, joints reached 0.40 rad/s.
+
 ## C++ formatting and linting
 
 From the repository root, check all C++ sources and headers with clang-format

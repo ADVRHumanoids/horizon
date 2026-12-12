@@ -37,7 +37,6 @@ Save every trajectory, then browse them in Viser (case and solver selectors):
   python reaching_benchmark.py --view results          # a saved run, no solving
 """
 import argparse
-from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -47,26 +46,11 @@ import time
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2] / "cpp"
-URDF = ROOT / "tests/data/kyon_full_spheres.urdf"
-POLICY = ROOT / "tests/data/kyon_full_disabled_collisions.json"
-TOOL = "dagana_1_base"
-FEET = [f"contact_{i}" for i in range(1, 5)]
-ARM_LINKS = ("shoulder", "elbow", "wrist", "dagana")
-# Environment blacklist: the lower legs and feet stand on the ground plane.
-GROUND_LINKS = tuple(f"knee_pitch_{i}_link" for i in range(1, 5)) + tuple(FEET)
+from horizon.examples.native.reaching_scene import (
+    URDF, TOOL, FEET, SELF_MARGIN, ENV_MARGIN, COM_MARGIN, COLLISION_WEIGHT, SMOOTHING,
+    EFFORT_WEIGHT, POSTURE_WEIGHT, CASES, start_configuration, _sdf, _geometry, _self_clearance,
+    _link_groups, _soft_minimum, _support, pose_metrics, obstacle_meshes)
 
-SELF_MARGIN, ENV_MARGIN, COM_MARGIN = .02, .03, .05
-# Self clearances are aggregated per link pair by a smooth minimum (KS):
-# 3234 sphere pairs per node as hard constraints exhaust IPOPT's linear solver
-# (MUMPS asked for 8.6 GB). KS never exceeds the minimum and underestimates
-# it by at most log(pairs)/KS_SHARPNESS (2 cm for 81 pairs), usually far less.
-KS_SHARPNESS = 200.
-# Soft collisions (Kokkos batched cost): .5 w sum(s softplus((margin-d)/s))^2.
-COLLISION_WEIGHT, SMOOTHING = 1e4, .005
-# Regularization of the redundant directions: joint velocity (effort) and
-# joint posture towards the start, both per node.
-EFFORT_WEIGHT, POSTURE_WEIGHT = .5, 1.
 # "kinematic": state q, input v, CoM inside the support polygon.
 # "dynamic": state (q, v), inputs (a, foot forces f), whole-body dynamics
 # through the unactuated base rows, unilateral normal forces instead of CoM.
@@ -86,56 +70,6 @@ MIN_NORMAL_FORCE = float(os.environ.get("BENCH_FMIN", 0.))
 FRICTION_WEIGHT = float(os.environ.get("BENCH_FW", 10.))  # 0 disables the cone
 FRICTION_SMOOTHING = float(os.environ.get("BENCH_FS", 1.))  # [N], 0: plain hinge
 
-
-# ---------------------------------------------------------------- scenes ---
-@dataclass
-class Case:
-    target: tuple
-    obstacles: list = field(default_factory=list)  # (kind, kwargs) for horizon.collision
-    reachable: bool = True
-    note: str = ""
-    start: str = "ready"  # or "folded": arms crossed, elbows 3 cm apart
-
-
-def start_configuration(robot, start):
-    """'ready': arms forward and apart (6.6 cm minimum arm clearance);
-    'folded': standing_configuration(collision_free=True), arms crossed."""
-    from horizon.examples.native.support import standing_configuration
-    if start == "folded":
-        return standing_configuration(robot, collision_free=True)
-    q = standing_configuration(robot, collision_free=False)
-    for arm, sign in ((1, 1), (2, -1)):
-        q[robot.joint_iq(f"shoulder_yaw_{arm}")] = 0.
-        q[robot.joint_iq(f"shoulder_pitch_{arm}")] = sign*1.
-    return q
-
-
-def _box(lower, upper):
-    lower, upper = np.asarray(lower, float), np.asarray(upper, float)
-    return ("Box", dict(center=(lower+upper)/2, size=upper-lower))
-
-
-CASES = {
-    "free_near": Case((.55, .05, .85), note="short move, free space"),
-    "folded_near": Case((.55, .05, .85), start="folded", note="free_near from crossed arms"),
-    "free_floor": Case((.75, -.02, .15), note="pick from the floor in front (lesson 11)"),
-    "free_high": Case((.5, .2, 1.6), note="reach up"),
-    "side": Case((.1, .85, .7), note="lateral reach, CoM margin likely active"),
-    "behind": Case((-.5, .45, .9), note="reach behind the shoulder"),
-    "table_far": Case((.95, 0., .85), [_box((.6, -.5, 0.), (1.3, .5, .7))],
-                      note="far across a table top, stability-limited"),
-    "shelf_slot": Case((.85, .05, .67), [_box((.65, -.4, .45), (1.05, .4, .5)),
-                                        _box((.65, -.4, .85), (1.05, .4, .9)),
-                                        _box((1.05, -.4, 0.), (1.1, .4, 1.2))],
-                       note="into a 35 cm shelf slot"),
-    # The pillar starts 7 cm from the gripper (at x = .6 the start pose was in collision).
-    "pillar": Case((.95, .25, .9), [("Cylinder", dict(center=(.72, .2, .8), radius=.07, length=1.6))],
-                   note="behind a pillar on the direct route"),
-    # The bar clears the pelvis by 7.5 cm at the start (5 mm at x = .55).
-    "under_bar": Case((.9, 0., .4), [_box((.62, -.8, .75), (.72, .8, .85))],
-                      note="dip under a horizontal bar"),
-    "unreachable": Case((1.6, 0., .9), reachable=False, note="beyond reach: least squares"),
-}
 
 SOLVERS = {
     # Lesson 11's tuning: Gauss-Newton, AL bounds, node merit weights.
@@ -169,56 +103,6 @@ ILQR_BASE.update(json.loads(os.environ.get("BENCH_ILQR_OPTS", "{}")))
 IPOPT_BASE = {"ipopt.print_level": 0, "print_time": 0, "ipopt.tol": 1e-6,
               "ipopt.constr_viol_tol": 1e-7, "ipopt.max_cpu_time": 1e4}
 
-
-def _sdf(case):
-    from horizon import collision
-    objects = [collision.Box(center=(0., 0., -.25), size=(6., 6., .5))]  # ground
-    objects += [getattr(collision, kind)(**kwargs) for kind, kwargs in case.obstacles]
-    return collision.build_sdf(objects, bounds=((-1.4, -1.6, -.3), (2.2, 1.6, 2.2)), voxel_size=.02)
-
-
-def _geometry(robot):
-    from horizon.collision import CollisionSpheres, self_collision_pairs
-    full = CollisionSpheres.from_urdf(URDF)
-    # Environment: every sphere but the lower legs and feet, which stand on the
-    # ground plane (part of the scene SDF). Self pairs keep those between an arm and another body part: the legs and
-    # pelvis cannot reach each other with fixed feet, and joint limits keep an
-    # arm clear of itself (its elbow and wrist spheres start 1 cm apart).
-    upper = full.excluding(GROUND_LINKS)
-
-    def part(link):
-        if link.startswith(ARM_LINKS):
-            return "arm_1" if "_1" in link else "arm_2"
-        return link
-
-    pairs = [(i, j) for i, j in self_collision_pairs(full, disabled_pairs=POLICY)
-             if part(full.spheres[i][0]).startswith("arm") | part(full.spheres[j][0]).startswith("arm")
-             and part(full.spheres[i][0]) != part(full.spheres[j][0])]
-    return full, upper, pairs
-
-
-def _self_clearance(robot, q, geometry, pairs):
-    from horizon.collision import _clearance
-    return _clearance(robot, q, geometry, pairs, None, ("benchmark_self", tuple(pairs)))
-
-
-def _link_groups(geometry, pairs):
-    groups = {}
-    for index, (i, j) in enumerate(pairs):
-        groups.setdefault(tuple(sorted((geometry.spheres[i][0], geometry.spheres[j][0]))), []).append(index)
-    return list(groups.values())
-
-
-def _soft_minimum(values, groups, sharpness=KS_SHARPNESS):
-    """Per-group smooth minimum -log(sum(exp(-k d)))/k, shifted by the exact
-    minimum for numerical range (the shift's derivative cancels)."""
-    import casadi as cs
-    result = []
-    for group in groups:
-        d = values[group]
-        m = cs.mmin(d)
-        result.append(m - cs.log(cs.sum1(cs.exp(-sharpness*(d - m))))/sharpness)
-    return cs.vertcat(*result)
 
 
 class BatchedCostNode:
@@ -312,14 +196,6 @@ def _difference_jacobian(robot):
     return jacobian
 
 
-def _support(robot, q0):
-    """CoM xy constraints A c <= b: the feet rectangle shrunk by COM_MARGIN."""
-    feet = np.asarray(robot.framePositions(FEET, q0))[:2]
-    lower, upper = feet.min(axis=1), feet.max(axis=1)
-    A = np.array([[1, 0], [-1, 0], [0, 1], [0, -1]], float)
-    b = np.r_[upper[0], -lower[0], upper[1], -lower[1]]
-    return A, b
-
 
 # ---------------------------------------------------------------- problem ---
 def build(case, backend, formulation, nodes, horizon):
@@ -405,7 +281,7 @@ def build(case, backend, formulation, nodes, horizon):
 
 
 def _collision_terms(problem, robot, q, backend, formulation, full, upper, pairs, sdf, n,
-                     state_size=0):
+                     state_size=0, nodes=None):
     """Soft: Kokkos batched costs (iLQR natively, IPOPT through per-node
     callbacks of q). Hard: smooth-min self and per-sphere environment
     constraints. Returns the batched costs iLQR must register."""
@@ -415,7 +291,7 @@ def _collision_terms(problem, robot, q, backend, formulation, full, upper, pairs
                 "self_collision": (_soft_minimum(_self_clearance(robot, q, full, pairs),
                                                  _link_groups(full, pairs)), SELF_MARGIN),
                 "environment": (environment_collision(robot, q, upper, sdf), ENV_MARGIN)}.items():
-            constraint = problem.createConstraint(name, value, nodes=range(1, n+1))
+            constraint = problem.createConstraint(name, value, nodes=nodes if nodes is not None else range(1, n+1))
             constraint.setBounds(np.full(value.shape[0], margin), np.full(value.shape[0], np.inf))
         return {}
     size = state_size if backend == "ilqr" else 0
@@ -531,9 +407,6 @@ def build_dynamic(case, backend, formulation, nodes, horizon):
 
 def verify(robot, context, case, qs, vs, horizon, samples=5, accelerations=None, forces=None):
     """Feasibility checked densely along the piecewise-constant-velocity path."""
-    from horizon.collision import environment_collision
-    full, upper, pairs, sdf = context["full"], context["upper"], context["pairs"], context["sdf"]
-    A, b = context["support"]
     dt = horizon/(qs.shape[1]-1)
     # Kinematic: q+ = q (+) dt v. Dynamic (semi-implicit): q+ = q (+) dt (v + dt a).
     steps = vs[:, :qs.shape[1]-1] if accelerations is None else vs[:, :-1] + dt*accelerations
@@ -542,17 +415,12 @@ def verify(robot, context, case, qs, vs, horizon, samples=5, accelerations=None,
         for s in range(samples):
             path.append(np.asarray(robot.integrate(qs[:, k], dt*s/samples*steps[:, k])).ravel())
     path.append(qs[:, -1])
-    env = min(np.min(environment_collision(robot, p, upper, sdf)) for p in path)
-    self_ = min(np.min(_self_clearance(robot, p, full, pairs)) for p in path)
-    com = min(np.min(b - A @ np.asarray(robot.comPosition(p)).ravel()[:2]) for p in path)
-    feet = max(np.max(np.linalg.norm(np.asarray(robot.framePositions(FEET, p)).T - context["feet0"], axis=1))
-               for p in qs.T)
+    along, nodes = pose_metrics(robot, context, np.column_stack(path)), pose_metrics(robot, context, qs)
+    env, self_, com, feet = along["env"], along["self"], along["com"], nodes["feet"]
     defect = max(np.linalg.norm(robot.difference(np.asarray(robot.integrate(qs[:, k], dt*steps[:, k])).ravel(),
                                                  qs[:, k+1])) for k in range(steps.shape[1]))
     tool = np.asarray(robot.framePositions([TOOL], qs[:, -1])).ravel()
-    lower, upper_limit = robot.lower_position_limit, robot.upper_position_limit
-    finite = np.isfinite(lower) & np.isfinite(upper_limit)
-    limits = max(0., np.max(np.maximum(lower[finite] - qs[finite].T, qs[finite].T - upper_limit[finite])))
+    limits = nodes["limits"]
     result = dict(tool_error=float(np.linalg.norm(tool - case.target)), env=float(env), self=float(self_),
                   com=float(com), feet=float(feet), defect=float(defect), limits=float(limits),
                   speed=float(np.max(np.abs(vs))),
@@ -665,14 +533,7 @@ def _visualize(robot, case, context, qs, horizon, options):
     import tempfile
     import trimesh
     from horizon.examples.native.visualization import visualize_robot
-    meshes = []
-    for kind, kwargs in case.obstacles:
-        if kind == "Box":
-            meshes.append(trimesh.creation.box(extents=kwargs["size"],
-                                               transform=trimesh.transformations.translation_matrix(kwargs["center"])))
-        elif kind == "Cylinder":
-            meshes.append(trimesh.creation.cylinder(radius=kwargs["radius"], height=kwargs["length"],
-                                                    transform=trimesh.transformations.translation_matrix(kwargs["center"])))
+    meshes = obstacle_meshes(case)
     mesh = None
     if meshes:
         mesh = Path(tempfile.mkdtemp(prefix="reaching-")) / "scene.stl"
@@ -687,7 +548,6 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
     pick a case and a solver, play the motion with its scene, target, tool
     path and result metrics."""
     import tempfile
-    import trimesh
     import viser
     import yourdfpy
     from viser.extras import ViserUrdf
@@ -734,11 +594,7 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
             handle.remove()
         handles.clear()
         case, solver = case_menu.value, solver_menu.value
-        for i, (kind, kwargs) in enumerate(CASES[case].obstacles):
-            translation = trimesh.transformations.translation_matrix(kwargs["center"])
-            mesh = (trimesh.creation.box(extents=kwargs["size"], transform=translation) if kind == "Box" else
-                    trimesh.creation.cylinder(radius=kwargs["radius"], height=kwargs["length"],
-                                              transform=translation))
+        for i, mesh in enumerate(obstacle_meshes(CASES[case])):
             handles.append(server.scene.add_mesh_simple(f"/obstacle/{i}", mesh.vertices, mesh.faces,
                                                         color=(200, 70, 70), opacity=.6))
         handles.append(server.scene.add_icosphere("/target", radius=.03, color=(240, 100, 35),
