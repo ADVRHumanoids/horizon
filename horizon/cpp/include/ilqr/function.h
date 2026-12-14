@@ -12,6 +12,7 @@
 #include <typeindex>
 #include <utility>
 #include <vector>
+#include <vector>
 
 namespace horizon::ilqr
 {
@@ -219,6 +220,32 @@ class BatchedCost
         (void)states, (void)tau, (void)allowance;
         return true;
     }
+};
+
+/** State-only inequality rows of horizon nodes, differentiated in tangent
+ * coordinates (e.g. collision clearances on a device). prepare() computes
+ * the values of every row and, with derivatives, the Jacobians of the rows
+ * whose value is at most the Jacobian threshold (the rows a screened QP
+ * keeps), listed per node in increasing order. Failed prepares invalidate
+ * all results.
+ */
+class BatchedConstraint
+{
+  public:
+    virtual ~BatchedConstraint() = default;
+    virtual std::unique_ptr<BatchedConstraint> clone() const = 0;
+    virtual int stateSize() const = 0;
+    virtual int tangentSize() const = 0;
+    virtual int rows() const = 0;
+    /** Rows above it get no Jacobian (+inf, the default: every row). */
+    virtual void setJacobianThreshold(double threshold) = 0;
+    virtual void prepare(MatrixInput states, bool derivatives) = 0;
+    /** Values of every row at a batch column. */
+    virtual Input values(int node) const = 0;
+    /** Rows with a Jacobian at a batch column, increasing. */
+    virtual const std::vector<int> &jacobianRows(int node) const = 0;
+    /** Their Jacobians, jacobianRows(node).size() x tangentSize(). */
+    virtual MatrixInput jacobian(int node) const = 0;
 };
 
 /** Convenience adapter for stateless/reentrant C++ callbacks. For mutable

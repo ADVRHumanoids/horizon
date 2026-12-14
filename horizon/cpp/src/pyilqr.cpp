@@ -2,6 +2,7 @@
 #include "horizon/device_collision.h"
 #endif
 #include "pyilqr_helpers.h"
+#include "ilqr/ocp_qp_solver.h"
 
 void bindIlqrFunctions(py::module_ &m);
 void bindIlqrCollision(py::module_ &m);
@@ -9,10 +10,83 @@ void bindIlqrCollision(py::module_ &m);
 void bindIlqrPinocchio(py::module_ &m);
 #endif
 
+namespace
+{
+void bindOcpQp(py::module_ &m)
+{
+    using namespace horizon::ilqr;
+    m.def("availableOcpQpSolvers", &availableOcpQpSolvers,
+          "structured OCP-QP backends (ilqr.step_solver) compiled in");
+    py::class_<OcpQpStage>(m, "OcpQpStage")
+        .def(py::init<>())
+        .def_readwrite("A", &OcpQpStage::A)
+        .def_readwrite("B", &OcpQpStage::B)
+        .def_readwrite("b", &OcpQpStage::b)
+        .def_readwrite("Q", &OcpQpStage::Q)
+        .def_readwrite("S", &OcpQpStage::S)
+        .def_readwrite("R", &OcpQpStage::R)
+        .def_readwrite("q", &OcpQpStage::q)
+        .def_readwrite("r", &OcpQpStage::r)
+        .def_readwrite("idxbx", &OcpQpStage::idxbx)
+        .def_readwrite("idxbu", &OcpQpStage::idxbu)
+        .def_readwrite("lbx", &OcpQpStage::lbx)
+        .def_readwrite("ubx", &OcpQpStage::ubx)
+        .def_readwrite("lbu", &OcpQpStage::lbu)
+        .def_readwrite("ubu", &OcpQpStage::ubu)
+        .def_readwrite("C", &OcpQpStage::C)
+        .def_readwrite("D", &OcpQpStage::D)
+        .def_readwrite("lg", &OcpQpStage::lg)
+        .def_readwrite("ug", &OcpQpStage::ug)
+        .def_readwrite("soft", &OcpQpStage::soft)
+        .def_readwrite("Zl", &OcpQpStage::Zl)
+        .def_readwrite("Zu", &OcpQpStage::Zu)
+        .def_readwrite("zl", &OcpQpStage::zl)
+        .def_readwrite("zu", &OcpQpStage::zu);
+    py::class_<OcpQpSettings>(m, "OcpQpSettings")
+        .def(py::init<>())
+        .def_readwrite("mode", &OcpQpSettings::mode)
+        .def_readwrite("tolerance", &OcpQpSettings::tolerance)
+        .def_readwrite("max_iterations", &OcpQpSettings::max_iterations)
+        .def_readwrite("regularization", &OcpQpSettings::regularization)
+        .def_readwrite("warm_start", &OcpQpSettings::warm_start);
+    py::class_<OcpQpResult>(m, "OcpQpResult")
+        .def_readonly("solved", &OcpQpResult::solved)
+        .def_readonly("status", &OcpQpResult::status)
+        .def_readonly("message", &OcpQpResult::message)
+        .def_readonly("iterations", &OcpQpResult::iterations)
+        .def_readonly("max_residual", &OcpQpResult::max_residual)
+        .def_readonly("x", &OcpQpResult::x)
+        .def_readonly("u", &OcpQpResult::u)
+        .def_readonly("pi", &OcpQpResult::pi)
+        .def_readonly("y", &OcpQpResult::y)
+        .def_readonly("yx", &OcpQpResult::yx)
+        .def_readonly("yu", &OcpQpResult::yu)
+        .def_readonly("sl", &OcpQpResult::sl)
+        .def_readonly("su", &OcpQpResult::su);
+    py::class_<OcpQpSolver>(m, "OcpQpSolver")
+        .def(py::init(
+                 [](const std::string &name, const OcpQpSettings &settings)
+                 { return makeOcpQpSolver(name, settings); }),
+             py::arg("name") = "hpipm", py::arg("settings") = OcpQpSettings{})
+        .def_property_readonly("name", &OcpQpSolver::name)
+        .def("reset", &OcpQpSolver::reset)
+        .def(
+            "solve",
+            [](OcpQpSolver &self, const std::vector<OcpQpStage> &stages)
+            {
+                OcpQp qp{stages};
+                py::gil_scoped_release release;
+                return self.solve(qp);
+            },
+            py::arg("stages"));
+}
+} // namespace
+
 PYBIND11_MODULE(pyilqr, m)
 {
     m.def("availableQpSolvers", &horizon::ilqr::availableQpSolvers,
           "QP backends for ilqr.initial_state_qp compiled into this module");
+    bindOcpQp(m);
     bindIlqrFunctions(m);
     bindIlqrCollision(m);
 #ifdef HORIZON_WITH_PINOCCHIO
@@ -108,6 +182,19 @@ PYBIND11_MODULE(pyilqr, m)
              {
                  solver.setBatchedCost(nodes, name, cost);
              })
+        .def(
+            "setBatchedInequality",
+            [](IterativeLQR &solver, const std::vector<int> &nodes,
+               const std::string &name,
+               const horizon::collision::DeviceCollisionConstraint &batch,
+               const Eigen::VectorXd &lb, const Eigen::VectorXd &ub,
+               int offset)
+            {
+                solver.setBatchedInequality(nodes, name, batch, lb, ub,
+                                            offset);
+            },
+            py::arg("nodes"), py::arg("name"), py::arg("batch"),
+            py::arg("lb"), py::arg("ub"), py::arg("tangent_offset") = 0)
 #endif
         .def("setCost",
              py::overload_cast<std::vector<int>,
@@ -137,6 +224,30 @@ PYBIND11_MODULE(pyilqr, m)
                  &IterativeLQR::setInequalityConstraint),
              py::arg("indices"), py::arg("manager"), py::arg("name"),
              py::arg("lb"), py::arg("ub"))
+        .def("setInequalitySoftness", &IterativeLQR::setInequalitySoftness,
+             py::arg("name"), py::arg("l1"), py::arg("l2") = 0.0)
+        .def("getOcpQpInfo",
+             [](const IterativeLQR &solver)
+             {
+                 const auto &info = solver.ocpQpInfo();
+                 py::dict d;
+                 d["backend"] = info.backend;
+                 d["calls"] = info.calls;
+                 d["failures"] = info.failures;
+                 d["iterations"] = info.iterations;
+                 d["max_iterations"] = info.max_iterations;
+                 d["elastic"] = info.elastic;
+                 d["seconds_allocate"] = info.seconds_allocate;
+                 d["seconds_fill"] = info.seconds_fill;
+                 d["seconds_ipm"] = info.seconds_ipm;
+                 d["seconds_extract"] = info.seconds_extract;
+                 d["allocations"] = info.allocations;
+                 d["rows"] = info.rows;
+                 d["active_rows"] = info.active_rows;
+                 d["seconds"] = info.seconds;
+                 d["last_status"] = info.last_status;
+                 return d;
+             })
         .def("setStateRegularization", &IterativeLQR::setStateRegularization,
              py::arg("value"))
         .def("getStateRegularization", &IterativeLQR::stateRegularization)

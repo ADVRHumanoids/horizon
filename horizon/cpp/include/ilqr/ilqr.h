@@ -18,6 +18,7 @@
 #include "function.h"
 #include "horizon/profiling.h"
 #include "iterate_filter.h"
+#include "ocp_qp_solver.h"
 #include "qp_solver.h"
 #include "state_space.h"
 
@@ -221,8 +222,10 @@ class IterativeLQR
     void setFinalConstraint(const casadi::Function &final_constraint);
 
     /**
-     * @brief set an inequality constraint lb <= h(x, u, p) <= ub on node 0
-     * or node 1 (indices {0} or {1}). Inequalities are rows of a QP (option
+     * @brief set an inequality constraint lb <= h(x, u, p) <= ub. With
+     * ilqr.step_solver = hpipm it may act on any nodes: its rows enter the
+     * structured QP of every step (see setInequalitySoftness for slack
+     * rows). Otherwise on node 0 or node 1 only (indices {0} or {1}). Inequalities are rows of a QP (option
      * "ilqr.initial_state_qp" names its backend): with a free initial state
      * the QP is over dx0, and du0, dx1 follow from the policy of node 0;
      * with a fixed initial state it is over du0 (the first input), and dx1
@@ -242,6 +245,39 @@ class IterativeLQR
                                  const std::string &name,
                                  const Eigen::VectorXd &lb,
                                  const Eigen::VectorXd &ub);
+
+    /**
+     * @brief Make the rows of an inequality soft (ilqr.step_solver = hpipm):
+     * violations v >= 0 cost l1 v + l2 v^2 / 2, at the scale of the other
+     * costs of the node (1/N on intermediate nodes), and are not part of
+     * the constraint violation. l1 above the rows' multipliers makes the
+     * penalty exact. Zero for both makes the rows hard again.
+     */
+    void setInequalitySoftness(const std::string &name, double l1, double l2);
+
+    /** Statistics of the structured QPs (ilqr.step_solver = hpipm),
+     * accumulated over the iterations of the last solve(). */
+    struct OcpQpInfo
+    {
+        std::string backend;
+        int calls = 0;       // QPs solved (successfully or not)
+        int failures = 0;    // QPs whose solution was not usable
+        int iterations = 0;  // interior-point iterations, summed
+        int max_iterations = 0;  // of a single QP
+        int rows = 0;        // inequality rows (general and box) of the last QP
+        int active_rows = 0; // of them binding at its solution
+        int elastic = 0;     // steps from the elastic retry (hard rows relaxed)
+        double seconds = 0;  // time in the backend, summed
+        // of which: workspace allocation, copy in, interior point, copy out
+        double seconds_allocate = 0, seconds_fill = 0, seconds_ipm = 0,
+               seconds_extract = 0;
+        int allocations = 0; // QPs whose dimensions changed
+        std::string last_status;
+    };
+    const OcpQpInfo &ocpQpInfo() const
+    {
+        return _ocp_qp_info;
+    }
 
     /** Accumulated over the iterations of the last solve(). */
     struct InitialStateQpInfo
@@ -305,6 +341,18 @@ class IterativeLQR
      */
     void setBatchedCost(std::vector<int> indices, const std::string &name,
                         const ilqr::BatchedCost &batch, int tangent_offset = 0);
+    /** Batched state-only inequality rows lb <= g(x) <= ub on the given
+     * nodes (upper bounds infinite), with tangent Jacobians in a contiguous
+     * block: rows of the structured QP (ilqr.step_solver = hpipm), screened
+     * like setInequalityConstraint's and made soft by setInequalitySoftness.
+     * The prototype is cloned; its Jacobian threshold is set from the
+     * bounds and ilqr.hpipm.screening.
+     */
+    void setBatchedInequality(std::vector<int> indices, const std::string &name,
+                              const ilqr::BatchedConstraint &batch,
+                              const Eigen::VectorXd &lb,
+                              const Eigen::VectorXd &ub,
+                              int tangent_offset = 0);
 
     bool solve(int max_iter);
 
@@ -450,6 +498,27 @@ class IterativeLQR
     const Eigen::MatrixXd &batched_states(BatchedCostRegistration &reg,
                                           const Eigen::MatrixXd &states);
     std::vector<BatchedCostRegistration> _batched_costs;
+    struct BatchedInequality
+    {
+        std::shared_ptr<ilqr::BatchedConstraint> batch;
+        std::string name;
+        std::vector<int> indices, node_to_batch;
+        Eigen::VectorXd lb, ub;
+        int offset = 0;
+        double soft_l1 = 0, soft_l2 = 0;
+        // the states of the last prepare, to skip repeated ones
+        Eigen::MatrixXd selected, prepared;
+        bool valid = false, derivatives = false;
+        bool soft() const
+        {
+            return soft_l1 > 0 || soft_l2 > 0;
+        }
+    };
+    std::vector<BatchedInequality> _batched_ineq;
+    // Values (and with derivatives the screened Jacobians) at states; no-op
+    // when already prepared there.
+    void prepare_batched_inequalities(const Eigen::MatrixXd &states,
+                                      bool derivatives);
 
     void linearize_quadratize_inner(int i);
 
@@ -473,6 +542,17 @@ class IterativeLQR
     void backward_pass_iter(int i);
 
     void kkt_solve();
+
+    // Step and multipliers from the structured QP (ilqr.step_solver = hpipm),
+    // written like kkt_solve; false if no usable QP solution was found even
+    // with increased regularization.
+    bool ocp_qp_solve();
+    bool ocp_qp_attempt(bool elastic);
+    bool has_inequality_rows() const;
+    bool hpipm_step() const
+    {
+        return _ocp_qp_solver != nullptr;
+    }
 
     void optimize_initial_state();
 
@@ -520,7 +600,8 @@ class IterativeLQR
                             const Eigen::VectorXd &lb,
                             const Eigen::VectorXd &ub);
 
-    // L1 violation of the inequalities of nodes 0 and 1.
+    // L1 violation of the hard inequalities (nodes 0 and 1, or all nodes
+    // with ilqr.step_solver = hpipm, which also adds the inequality bounds).
     double compute_inequality_violation(const Eigen::MatrixXd &xtrj,
                                         const Eigen::MatrixXd &utrj);
 
@@ -683,18 +764,47 @@ class IterativeLQR
     CostPtrMap _cost_map;
     ConstraintPtrMap _constr_map;
 
-    // Inequalities of nodes 0 and 1, rows of the initial-state or the
-    // first-input QP.
+    // Inequalities: rows of the initial-state or the first-input QP (nodes
+    // 0 and 1), or of the structured QP (all nodes, step solver hpipm).
     struct InequalityEntry
     {
         std::shared_ptr<ConstraintEntity> entity;
         Eigen::VectorXd lb, ub;
-        int node = 0;
+        std::vector<int> nodes;
+        double soft_l1 = 0, soft_l2 = 0;
+        bool soft() const
+        {
+            return soft_l1 > 0 || soft_l2 > 0;
+        }
     };
     std::map<std::string, InequalityEntry> _ineq_map;
-    // per node (0 and 1), built by updateIndices; bounds stacked like the rows
-    std::array<std::unique_ptr<Constraint>, 2> _inequality;
-    std::array<Eigen::VectorXd, 2> _ineq_lb, _ineq_ub;
+    // per node, built by updateIndices: hard rows, and soft rows with their
+    // weights, bounds stacked like the rows
+    std::vector<std::unique_ptr<Constraint>> _inequality, _soft_inequality;
+    std::vector<Eigen::VectorXd> _ineq_lb, _ineq_ub;
+    std::vector<Eigen::VectorXd> _soft_lb, _soft_ub, _soft_l1, _soft_l2;
+    // structured-QP step (ilqr.step_solver = hpipm)
+    std::unique_ptr<ilqr::OcpQpSolver> _ocp_qp_solver;
+    ilqr::OcpQp _ocp_qp;
+    OcpQpInfo _ocp_qp_info;
+    // hard and soft inequality rows with more slack are left out of the QP
+    double _ocp_qp_screening = std::numeric_limits<double>::infinity();
+    // L1 weight of the elastic retry (0: none) and the violation the last
+    // elastic step leaves, which its merit slope does not credit
+    double _ocp_qp_elastic = 100, _elastic_residual = 0;
+    // line search ceiling on violation + defect: max(10 h0, the option
+    // ilqr.hpipm.violation_limit) with h0 at the start of solve()
+    double _ocp_qp_violation_limit = .2, _ocp_qp_violation_ceiling = 0;
+    // per node: the rows kept, the coordinates bounded by boxes
+    std::vector<std::vector<int>> _ocp_qp_kept_hard, _ocp_qp_kept_soft,
+        _ocp_qp_box_coordinates;
+    // predicted change of the soft-row penalty along the full step of the
+    // last QP (part of the cost slope)
+    double _soft_penalty_change = 0;
+    Eigen::VectorXd _node_soft_penalty, _node_ineq_violation;
+    // soft-row penalty of a trajectory, at the cost scale (part of the cost)
+    double compute_soft_penalty(const Eigen::MatrixXd &xtrj,
+                                const Eigen::MatrixXd &utrj);
     std::unique_ptr<ilqr::QpSolver> _qp_solver;
     double _qp_regularization = 1e-9;
     InitialStateQpInfo _qp_info;

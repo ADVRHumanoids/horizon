@@ -80,7 +80,7 @@ class NativeCompilation:
             exact = not is_constraint and supported and (exact_all or name in exact_names)
             self._register(name, expression, cost=not is_constraint, exact=exact)
             self.terms.append((fun, is_constraint))
-            if is_constraint and not (initial_state_qp_enabled(options)
+            if is_constraint and not (inequalities_enabled(options)
                                       and not np.array_equal(*self._bounds(fun))):
                 self._targets(fun)  # equalities only, unless the initial-state QP takes inequalities
         unknown = exact_names - residual_names
@@ -142,11 +142,11 @@ class NativeCompilation:
         return [lower[:, k] for k in range(lower.shape[1])]
 
     def _attach_constraint(self, solver, fun):
-        # Inequalities (ilqr.initial_state_qp) go whole to the QP of node 0.
+        # Inequalities go whole to the QP (of node 0, or the structured QP).
         bounds = solver._inequality_bounds(fun) if solver._initial_state_qp() else None
         if bounds is not None:
-            node, lower, upper = bounds
-            solver.ilqr.setInequalityConstraint([node], self.manager, fun.getName(), lower, upper)
+            nodes, lower, upper = bounds
+            solver.ilqr.setInequalityConstraint(nodes, self.manager, fun.getName(), lower, upper)
         else:
             solver.ilqr.setConstraint(fun.getNodes(), self.manager, fun.getName(), self._targets(fun))
 
@@ -168,6 +168,37 @@ class NativeCompilation:
 def initial_state_qp_enabled(options):
     """True when ilqr.initial_state_qp names a backend (inequalities allowed on nodes 0 and 1)."""
     return options.get("ilqr.initial_state_qp", "") not in ("", "none", None)
+
+
+def hpipm_step_enabled(options):
+    """True when the iLQR step is the structured QP (inequalities on any nodes)."""
+    return options.get("ilqr.step_solver", "") == "hpipm"
+
+
+def inequalities_enabled(options):
+    """True when constraints with inequality bounds are QP rows of iLQR."""
+    return initial_state_qp_enabled(options) or hpipm_step_enabled(options)
+
+
+def inequality_bounds(fun, options):
+    """(nodes, lb, ub) of a constraint with inequality rows, else None. With
+    ilqr.step_solver = hpipm it may act on any nodes, with the same bounds
+    on all of them; otherwise on node 0 or node 1."""
+    lower, upper = NativeCompilation._bounds(fun)
+    if np.array_equal(lower, upper):
+        return None
+    nodes = [int(k) for k in fun.getNodes()]
+    if hpipm_step_enabled(options):
+        if not (np.array_equal(lower, lower[:, :1].repeat(len(nodes), 1))
+                and np.array_equal(upper, upper[:, :1].repeat(len(nodes), 1))):
+            raise ValueError(f"constraint '{fun.getName()}': inequality bounds must be the same "
+                             "on all nodes (ilqr.step_solver = hpipm)")
+        return nodes, lower[:, 0], upper[:, 0]
+    if nodes not in ([0], [1]):
+        raise ValueError(f"constraint '{fun.getName()}': inequalities are supported on node 0 or node 1 "
+                         f"(ilqr.initial_state_qp), or on any nodes with ilqr.step_solver = hpipm, "
+                         f"not on nodes {nodes}")
+    return nodes, lower[:, 0], upper[:, 0]
 
 
 def exact_residual_selection(value):

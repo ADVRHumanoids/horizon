@@ -95,11 +95,22 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     {
         c.space = _space;
     }
-    for (auto &ineq : _inequality)
+    _inequality.resize(_N + 1);
+    _soft_inequality.resize(_N + 1);
+    for (auto *list : {&_inequality, &_soft_inequality})
     {
-        ineq = std::make_unique<Constraint>(_ns, _nu);
-        ineq->space = _space;
+        for (auto &ineq : *list)
+        {
+            ineq = std::make_unique<Constraint>(_ns, _nu);
+            ineq->space = _space;
+        }
     }
+    _ineq_lb.resize(_N + 1);
+    _ineq_ub.resize(_N + 1);
+    _soft_lb.resize(_N + 1);
+    _soft_ub.resize(_N + 1);
+    _soft_l1.resize(_N + 1);
+    _soft_l2.resize(_N + 1);
     _fp_res->defect_values.setZero(_nx, _N);
     // set options _hxx_reg_base
     _verbose = value_or(opt, "ilqr.verbose", 0);
@@ -175,6 +186,92 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
             "invalid globalization damping or stationarity tolerance");
     }
     _use_kkt_solver = value_or(opt, "ilqr.use_kkt_solver", 0);
+    {
+        const auto step_solver = value_or<std::string>(
+            opt, "ilqr.step_solver", _use_kkt_solver ? "kkt" : "riccati");
+        if (step_solver == "kkt")
+        {
+            _use_kkt_solver = true;
+        }
+        else if (step_solver == "hpipm")
+        {
+            if (_use_kkt_solver)
+            {
+                throw std::invalid_argument(
+                    "ilqr.use_kkt_solver contradicts ilqr.step_solver = hpipm");
+            }
+            if (_globalization != "legacy" || _enable_auglag || _rti)
+            {
+                throw std::invalid_argument(
+                    "ilqr.step_solver = hpipm needs the legacy globalization, "
+                    "no augmented Lagrangian (bounds are hard QP rows) and "
+                    "no RTI");
+            }
+            if (_qp_solver)
+            {
+                throw std::invalid_argument(
+                    "ilqr.initial_state_qp is part of ilqr.step_solver = hpipm");
+            }
+            // bounds are hard rows of the QP: no bound penalty in the cost
+            _rho = _rho_base = 0;
+            ilqr::OcpQpSettings settings;
+            settings.mode =
+                value_or<std::string>(opt, "ilqr.hpipm.mode", settings.mode);
+            settings.tolerance =
+                value_or(opt, "ilqr.hpipm.tolerance", settings.tolerance);
+            settings.max_iterations =
+                value_or(opt, "ilqr.hpipm.max_iter", settings.max_iterations);
+            settings.regularization = value_or(opt, "ilqr.hpipm.regularization",
+                                               settings.regularization);
+            settings.warm_start =
+                value_or(opt, "ilqr.hpipm.warm_start", int(settings.warm_start));
+            // ilqr.hpipm.arg.<name>: HPIPM interior-point arguments
+            const std::string prefix = "ilqr.hpipm.arg.";
+            for (const auto &[key, value] : opt)
+            {
+                if (key.rfind(prefix, 0) != 0)
+                {
+                    continue;
+                }
+                const double *real = std::get_if<double>(&value);
+                const int *integer = std::get_if<int>(&value);
+                if (!real && !integer)
+                {
+                    throw std::invalid_argument(key + " must be a number");
+                }
+                settings.arguments[key.substr(prefix.size())] =
+                    real ? *real : *integer;
+            }
+            _ocp_qp_screening = value_or(opt, "ilqr.hpipm.screening",
+                                         _ocp_qp_screening);
+            _ocp_qp_elastic =
+                value_or(opt, "ilqr.hpipm.elastic", _ocp_qp_elastic);
+            if (!(_ocp_qp_elastic >= 0) || !std::isfinite(_ocp_qp_elastic))
+            {
+                throw std::invalid_argument(
+                    "ilqr.hpipm.elastic must be finite and nonnegative");
+            }
+            _ocp_qp_violation_limit = value_or(
+                opt, "ilqr.hpipm.violation_limit", _ocp_qp_violation_limit);
+            if (!(_ocp_qp_violation_limit > 0))
+            {
+                throw std::invalid_argument(
+                    "ilqr.hpipm.violation_limit must be positive");
+            }
+            if (!(_ocp_qp_screening > 0))
+            {
+                throw std::invalid_argument(
+                    "ilqr.hpipm.screening must be positive (inf: off)");
+            }
+            _ocp_qp_solver = ilqr::makeOcpQpSolver("hpipm", settings);
+            _ocp_qp_info.backend = "hpipm";
+        }
+        else if (step_solver != "riccati")
+        {
+            throw std::invalid_argument(
+                "ilqr.step_solver must be riccati, kkt or hpipm");
+        }
+    }
 
     _hxx_reg = value_or(opt, "ilqr.hxx_reg", 0.0);
     _hxx_reg_initial = _hxx_reg;
@@ -748,10 +845,15 @@ void IterativeLQR::registerInequality(const std::string &name,
                                       const Eigen::VectorXd &lb,
                                       const Eigen::VectorXd &ub)
 {
-    if (indices.size() != 1 || indices[0] < 0 || indices[0] > 1)
+    if (hpipm_step())
+    {
+        validateIndices(indices);
+    }
+    else if (indices.size() != 1 || indices[0] < 0 || indices[0] > 1)
     {
         throw std::invalid_argument(
-            "inequality constraints are supported on node 0 or node 1 only");
+            "inequality constraints are supported on node 0 or node 1 only, "
+            "or on any nodes with ilqr.step_solver = hpipm");
     }
     const int dim = entity->C().rows();
     if (lb.size() != dim || ub.size() != dim ||
@@ -761,10 +863,52 @@ void IterativeLQR::registerInequality(const std::string &name,
             "inequality bounds must match the constraint size, lb <= ub");
     }
     entity->indices = indices;
-    const int node = indices[0];
-    _ineq_map[name] = InequalityEntry{std::move(entity), lb, ub, node};
+    InequalityEntry entry;
+    entry.entity = std::move(entity);
+    entry.lb = lb;
+    entry.ub = ub;
+    entry.nodes = std::move(indices);
+    // re-registration (new bounds or nodes) keeps the softness
+    if (auto it = _ineq_map.find(name); it != _ineq_map.end())
+    {
+        entry.soft_l1 = it->second.soft_l1;
+        entry.soft_l2 = it->second.soft_l2;
+    }
+    _ineq_map[name] = std::move(entry);
     _constr_values[name].setConstant(dim, _N + 1,
                                      std::numeric_limits<double>::quiet_NaN());
+    updateIndices();
+}
+
+void IterativeLQR::setInequalitySoftness(const std::string &name, double l1,
+                                         double l2)
+{
+    auto batched = std::find_if(_batched_ineq.begin(), _batched_ineq.end(),
+                                [&](const BatchedInequality &r)
+                                { return r.name == name; });
+    auto it = _ineq_map.find(name);
+    if (it == _ineq_map.end() && batched == _batched_ineq.end())
+    {
+        throw std::invalid_argument("no inequality named '" + name + "'");
+    }
+    if (!(l1 >= 0 && l2 >= 0 && std::isfinite(l1) && std::isfinite(l2)))
+    {
+        throw std::invalid_argument(
+            "inequality softness weights must be finite and nonnegative");
+    }
+    if ((l1 > 0 || l2 > 0) && !hpipm_step())
+    {
+        throw std::invalid_argument(
+            "soft inequalities need ilqr.step_solver = hpipm");
+    }
+    if (batched != _batched_ineq.end())
+    {
+        batched->soft_l1 = l1;
+        batched->soft_l2 = l2;
+        return;
+    }
+    it->second.soft_l1 = l1;
+    it->second.soft_l2 = l2;
     updateIndices();
 }
 
@@ -814,14 +958,18 @@ void IterativeLQR::setIndices(const std::string &f_name,
 
     if (_ineq_map.count(f_name))
     {
-        if (indices.size() != 1 || indices[0] < 0 || indices[0] > 1)
+        if (hpipm_step())
+        {
+            validateIndices(indices);
+        }
+        else if (indices.size() != 1 || indices[0] < 0 || indices[0] > 1)
         {
             throw std::invalid_argument(
                 "inequality constraint '" + f_name +
                 "' is supported on node 0 or node 1 only");
         }
         auto &entry = _ineq_map.at(f_name);
-        entry.node = indices[0];
+        entry.nodes = indices;
         entry.entity->indices = indices;
         return;
     }
@@ -982,27 +1130,50 @@ void IterativeLQR::updateIndices()
         }
     }
 
-    // inequalities of nodes 0 and 1
-    for (int node = 0; node < 2; ++node)
+    // inequalities, hard and soft rows per node
+    for (int node = 0; node <= _N; ++node)
     {
-        auto &ineq = *_inequality[node];
-        ineq.clear();
-        ineq.geometry = _evaluation_contexts[node]->geometry;
-        std::vector<double> lb, ub;
+        auto &hard = *_inequality[node];
+        auto &soft = *_soft_inequality[node];
+        for (auto *ineq : {&hard, &soft})
+        {
+            ineq->clear();
+            ineq->geometry = _evaluation_contexts[node]->geometry;
+        }
+        std::vector<double> lb, ub, slb, sub, l1, l2;
+        auto append = [](std::vector<double> &to, const Eigen::VectorXd &v)
+        { to.insert(to.end(), v.data(), v.data() + v.size()); };
         for (auto &item : _ineq_map)
         {
-            if (item.second.node != node)
+            const auto &entry = item.second;
+            if (std::find(entry.nodes.begin(), entry.nodes.end(), node) ==
+                entry.nodes.end())
             {
                 continue;
             }
-            ineq.addConstraint(node_clone(item.second.entity, node));
-            lb.insert(lb.end(), item.second.lb.data(),
-                      item.second.lb.data() + item.second.lb.size());
-            ub.insert(ub.end(), item.second.ub.data(),
-                      item.second.ub.data() + item.second.ub.size());
+            if (entry.soft())
+            {
+                soft.addConstraint(node_clone(entry.entity, node));
+                append(slb, entry.lb);
+                append(sub, entry.ub);
+                l1.insert(l1.end(), entry.lb.size(), entry.soft_l1);
+                l2.insert(l2.end(), entry.lb.size(), entry.soft_l2);
+            }
+            else
+            {
+                hard.addConstraint(node_clone(entry.entity, node));
+                append(lb, entry.lb);
+                append(ub, entry.ub);
+            }
         }
-        _ineq_lb[node] = Eigen::Map<Eigen::VectorXd>(lb.data(), lb.size());
-        _ineq_ub[node] = Eigen::Map<Eigen::VectorXd>(ub.data(), ub.size());
+        auto vec = [](std::vector<double> &v)
+        { return Eigen::Map<Eigen::VectorXd>(v.data(), v.size()); };
+        _ineq_lb[node] = vec(lb);
+        _ineq_ub[node] = vec(ub);
+        _soft_lb[node] = vec(slb);
+        _soft_ub[node] = vec(sub);
+        _soft_l1[node] = vec(l1);
+        _soft_l2[node] = vec(l2);
     }
 }
 
@@ -1347,6 +1518,9 @@ bool IterativeLQR::solve(int max_iter)
         InitialStateQpInfo fresh;
         fresh.backend = _qp_info.backend;
         _qp_info = fresh;
+        OcpQpInfo fresh_ocp;
+        fresh_ocp.backend = _ocp_qp_info.backend;
+        _ocp_qp_info = fresh_ocp;
     }
     // Thread-local callback prevents independent solvers overwriting each
     // other's profiling destination. Worker callbacks use the same mutex.
@@ -1373,6 +1547,9 @@ bool IterativeLQR::solve(int max_iter)
     _fp_res->defect_norm = compute_defect(_xtrj, _utrj);
     _fp_res->bound_violation = compute_bound_penalty(_xtrj, _utrj);
 
+    _ocp_qp_violation_ceiling =
+        std::max(10 * (_fp_res->constraint_violation + _fp_res->defect_norm),
+                 _ocp_qp_violation_limit);
     _auglag_previous_violation = std::numeric_limits<double>::infinity();
     auglag_reset_tolerances();
     // clear filter
@@ -1455,6 +1632,19 @@ bool IterativeLQR::solve(int max_iter)
         if (_use_kkt_solver)
         {
             kkt_solve();
+        }
+        else if (hpipm_step())
+        {
+            if (!ocp_qp_solve())
+            {
+                if (_verbose)
+                {
+                    std::cout << "[ilqr] no usable QP solution ("
+                              << _ocp_qp_info.last_status
+                              << "), keeping the trajectory\n";
+                }
+                return false;
+            }
         }
         else
         {

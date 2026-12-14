@@ -38,6 +38,12 @@ double IterativeLQR::compute_merit_slope(double cost_slope, double mu_f,
     // available online
     // http://www.apmath.spbu.ru/cnsa/pdf/monograf/Numerical_Optimization2006.pdf
 
+    // An elastic QP step removes only part of the inequality violation.
+    if (hpipm_step())
+    {
+        constr_viol = std::max(0.0, constr_viol - _elastic_residual);
+    }
+
     if (_merit_node_weights.size() == _N + 1)
     {
         // J p = -h, so the L1 term decreases at the rate of its value.
@@ -81,6 +87,13 @@ double IterativeLQR::compute_cost_slope()
 
     auto dx = _dx.col(_N);
     der += _cost[_N].q().dot(dx);
+
+    // soft inequality rows: the change of their (convex) penalty in the
+    // QP model bounds its directional derivative from above
+    if (hpipm_step())
+    {
+        der += _soft_penalty_change;
+    }
 
     return der;
 }
@@ -226,7 +239,79 @@ double IterativeLQR::compute_cost(const Eigen::MatrixXd &xtrj,
         }
     }
 
-    return cost;
+    return cost + compute_soft_penalty(xtrj, utrj);
+}
+
+namespace
+{
+// v >= 0 below lb or above ub, zero inside
+double row_violation(double g, double lb, double ub)
+{
+    return std::max({0.0, lb - g, g - ub});
+}
+} // namespace
+
+double IterativeLQR::compute_soft_penalty(const Eigen::MatrixXd &xtrj,
+                                          const Eigen::MatrixXd &utrj)
+{
+    bool any = false;
+    for (int k = 0; k <= _N; ++k)
+    {
+        any = any || _soft_inequality[k]->is_valid();
+    }
+    for (const auto &reg : _batched_ineq)
+    {
+        any = any || reg.soft();
+    }
+    if (!any)
+    {
+        return 0;
+    }
+    prepare_batched_inequalities(xtrj, false);
+    _node_soft_penalty.setZero(_N + 1);
+    auto node = [&](int k)
+    {
+        auto &soft = *_soft_inequality[k];
+        double penalty = 0;
+        if (soft.is_valid())
+        {
+            soft.evaluate(xtrj.col(k), utrj.col(std::min(k, _N - 1)), k);
+            const auto g = soft.h();
+            for (int i = 0; i < g.size(); ++i)
+            {
+                const double v =
+                    row_violation(g[i], _soft_lb[k][i], _soft_ub[k][i]);
+                penalty += _soft_l1[k][i] * v + .5 * _soft_l2[k][i] * v * v;
+            }
+            for (auto &item : soft.items)
+            {
+                _constr_values.at(item->getName()).col(k) = item->h();
+            }
+        }
+        for (const auto &reg : _batched_ineq)
+        {
+            const int bk = reg.node_to_batch[k];
+            if (!reg.soft() || bk < 0)
+            {
+                continue;
+            }
+            const auto v = reg.batch->values(bk);
+            for (int i = 0; i < v.size(); ++i)
+            {
+                const double viol = row_violation(v[i], reg.lb[i], reg.ub[i]);
+                penalty += reg.soft_l1 * viol + .5 * reg.soft_l2 * viol * viol;
+            }
+        }
+        _node_soft_penalty[k] = penalty * _cost[k].scale;
+    };
+    parallel_for_nodes(node, [&]() { node(_N); });
+    // summed in node order: independent of the thread count
+    double total = 0;
+    for (int k = 0; k <= _N; ++k)
+    {
+        total += _node_soft_penalty[k];
+    }
+    return total;
 }
 
 double IterativeLQR::compute_bound_penalty(const Eigen::MatrixXd &xtrj,
@@ -265,23 +350,81 @@ double IterativeLQR::compute_bound_penalty(const Eigen::MatrixXd &xtrj,
 double IterativeLQR::compute_inequality_violation(const Eigen::MatrixXd &xtrj,
                                                   const Eigen::MatrixXd &utrj)
 {
-    double violation = 0;
-    for (int node = 0; node < 2; ++node)
+    _node_ineq_violation.setZero(_N + 1);
+    prepare_batched_inequalities(xtrj, false);
+    auto node = [&](int k)
     {
-        auto &ineq = *_inequality[node];
-        if (!ineq.is_valid())
+        double violation = 0;
+        for (const auto &reg : _batched_ineq)
         {
-            continue;
+            const int bk = reg.node_to_batch[k];
+            if (reg.soft() || bk < 0)
+            {
+                continue;
+            }
+            const auto v = reg.batch->values(bk);
+            for (int i = 0; i < v.size(); ++i)
+            {
+                violation += row_violation(v[i], reg.lb[i], reg.ub[i]);
+            }
         }
-        // node 1 is the final node when N = 1: its input is not used
-        ineq.evaluate(xtrj.col(node), utrj.col(std::min(node, _N - 1)), node);
-        const auto g = ineq.h();
-        for (auto &item : ineq.items)
+        auto &ineq = *_inequality[k];
+        if (ineq.is_valid())
         {
-            _constr_values[item->getName()].col(node) = item->h();
+            // the final node's input is not used
+            ineq.evaluate(xtrj.col(k), utrj.col(std::min(k, _N - 1)), k);
+            const auto g = ineq.h();
+            for (auto &item : ineq.items)
+            {
+                _constr_values.at(item->getName()).col(k) = item->h();
+            }
+            violation += (_ineq_lb[k] - g).cwiseMax(0.0).sum() +
+                (g - _ineq_ub[k]).cwiseMax(0.0).sum();
         }
-        violation += (_ineq_lb[node] - g).cwiseMax(0.0).sum() +
-            (g - _ineq_ub[node]).cwiseMax(0.0).sum();
+        // hard (inequality) bounds are rows of the structured QP
+        if (hpipm_step())
+        {
+            for (int j = 0; j < _ns; ++j)
+            {
+                if (_x_lb(j, k) < _x_ub(j, k))
+                {
+                    violation +=
+                        row_violation(xtrj(j, k), _x_lb(j, k), _x_ub(j, k));
+                }
+            }
+            for (int j = 0; k < _N && j < _nu; ++j)
+            {
+                if (_u_lb(j, k) < _u_ub(j, k))
+                {
+                    violation +=
+                        row_violation(utrj(j, k), _u_lb(j, k), _u_ub(j, k));
+                }
+            }
+        }
+        _node_ineq_violation[k] = violation;
+    };
+    if (hpipm_step())
+    {
+        parallel_for_nodes(node, [&]() { node(_N); });
+    }
+    else
+    {
+        // nodes 0 and 1 only
+        node(0);
+        node(1);
+    }
+    double violation = 0;
+    for (int k = 0; k <= _N; ++k)
+    {
+        violation += _node_ineq_violation[k];
+    }
+    for (const auto &reg : _batched_ineq)
+    {
+        auto &record = _constr_values.at(reg.name);
+        for (std::size_t i = 0; i < reg.indices.size(); ++i)
+        {
+            record.col(reg.indices[i]) = reg.batch->values(i);
+        }
     }
     return violation;
 }
@@ -656,6 +799,17 @@ bool IterativeLQR::line_search(int iter)
             std::abs(_fp_res->merit - merit) <= merit_roundoff)
         {
             _fp_res->accepted = true;
+        }
+
+        // Violation ceiling (as in filter methods): from a nearly feasible
+        // start the merit weight comes from multipliers of rows not yet
+        // active, and a long step can land deep inside geometry the
+        // linearization does not see.
+        if (_fp_res->accepted && hpipm_step() &&
+            _fp_res->constraint_violation + _fp_res->defect_norm >
+                _ocp_qp_violation_ceiling)
+        {
+            _fp_res->accepted = false;
         }
 
         if (_fp_res->accepted && collision_step &&

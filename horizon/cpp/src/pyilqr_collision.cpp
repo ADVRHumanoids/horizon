@@ -75,6 +75,43 @@ void bindIlqrCollision(py::module_ &m)
              py::arg("states"), py::arg("tau") = .9,
              py::arg("allowance") = .005)
         .def("distances", &DeviceCollisionCost::distances, py::arg("states"));
+    py::class_<DeviceCollisionConstraint,
+               std::shared_ptr<DeviceCollisionConstraint>>(
+        m, "DeviceCollisionConstraint")
+        .def_property_readonly("rows", &DeviceCollisionConstraint::rows)
+        .def("tangent_size", &DeviceCollisionConstraint::tangentSize)
+        .def("set_jacobian_threshold",
+             &DeviceCollisionConstraint::setJacobianThreshold)
+        .def("prepare_ms",
+             [](const DeviceCollisionConstraint &c)
+             { return c.statistics().prepare_ms; })
+        // Values (rows x nodes) and, with derivatives, per node the rows
+        // with a Jacobian and their Jacobians.
+        .def(
+            "evaluate",
+            [](DeviceCollisionConstraint &c, const Eigen::MatrixXd &states,
+               bool derivatives)
+            {
+                c.prepare(states, derivatives);
+                const int n = states.cols();
+                Eigen::MatrixXd values(c.rows(), n);
+                for (int k = 0; k < n; ++k)
+                {
+                    values.col(k) = c.values(k);
+                }
+                if (!derivatives)
+                {
+                    return py::make_tuple(values);
+                }
+                py::list rows, jacobians;
+                for (int k = 0; k < n; ++k)
+                {
+                    rows.append(c.jacobianRows(k));
+                    jacobians.append(Eigen::MatrixXd(c.jacobian(k)));
+                }
+                return py::make_tuple(values, rows, jacobians);
+            },
+            py::arg("states"), py::arg("derivatives") = true);
 #endif
     py::class_<DistanceField, std::shared_ptr<DistanceField>>(m,
                                                               "DistanceField")

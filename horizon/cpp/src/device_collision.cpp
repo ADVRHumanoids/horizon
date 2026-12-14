@@ -654,22 +654,20 @@ struct DeviceCollisionCost::Impl
     }
 };
 
-DeviceCollisionCost::DeviceCollisionCost(
-    DeviceRobotModel model, std::shared_ptr<const SdfGrid> grid,
-    std::vector<SphereDistanceFunction::Pair> pairs, double weight,
-    double margin, double smoothing, int state_size, int offset)
+namespace
 {
-    if (!Kokkos::is_initialized())
-    {
-        throw std::logic_error(
-            "initialize Kokkos before creating a device collision cost");
-    }
+// Topology, indexing and geometry checks shared by the device cost and
+// constraint; resolves state_size 0 to nq.
+void validateDeviceModel(const DeviceRobotModel &model,
+                         const std::shared_ptr<const SdfGrid> &grid,
+                         const std::vector<SphereDistanceFunction::Pair> &pairs,
+                         double margin, double smoothing, int &state_size,
+                         int offset)
+{
     if (model.nq < 1 || model.nv < 1 || model.nv > 1024 ||
-        model.joints.empty() || offset < 0 || !std::isfinite(weight) ||
-        weight < 0)
+        model.joints.empty() || offset < 0)
     {
-        throw std::invalid_argument(
-            "invalid device robot/cost dimensions or weight");
+        throw std::invalid_argument("invalid device robot dimensions");
     }
     if (!state_size)
     {
@@ -767,6 +765,25 @@ DeviceCollisionCost::DeviceCollisionCost(
         fields.push_back(grid);
     }
     SphereDistanceFunction validate(radii, fields, pairs, margin, smoothing);
+}
+} // namespace
+
+DeviceCollisionCost::DeviceCollisionCost(
+    DeviceRobotModel model, std::shared_ptr<const SdfGrid> grid,
+    std::vector<SphereDistanceFunction::Pair> pairs, double weight,
+    double margin, double smoothing, int state_size, int offset)
+{
+    if (!Kokkos::is_initialized())
+    {
+        throw std::logic_error(
+            "initialize Kokkos before creating a device collision cost");
+    }
+    if (!std::isfinite(weight) || weight < 0)
+    {
+        throw std::invalid_argument("invalid device collision weight");
+    }
+    validateDeviceModel(model, grid, pairs, margin, smoothing, state_size,
+                        offset);
     auto c = std::make_shared<Configuration>();
     c->model = std::move(model);
     c->grid = std::move(grid);
@@ -1373,5 +1390,509 @@ ilqr::Matrix DeviceCollisionCost::distances(ilqr::MatrixInput states)
         }
     }
     return result;
+}
+} // namespace horizon::collision
+
+// ---------------------------------------------------------------------------
+// Collision constraint rows on the device
+// ---------------------------------------------------------------------------
+namespace horizon::collision
+{
+struct DeviceCollisionConstraint::Configuration
+{
+    DeviceRobotModel model;
+    std::shared_ptr<const SdfGrid> grid;
+    std::vector<SphereDistanceFunction::Pair> pairs;
+    // CSR: the queries of row r are queries[offsets[r] .. offsets[r + 1])
+    std::vector<int> offsets, queries;
+    double sharpness;
+    int state_size, offset;
+    std::shared_ptr<SharedStatistics> statistics =
+        std::make_shared<SharedStatistics>();
+    int outputs() const
+    {
+        return (grid ? int(model.spheres.size()) : 0) + int(pairs.size());
+    }
+    int rows() const
+    {
+        return int(offsets.size()) - 1;
+    }
+};
+
+struct DeviceCollisionConstraint::Impl
+{
+    Kokkos::View<DeviceRobotModel::Joint *, Memory> joints;
+    Kokkos::View<DeviceRobotModel::Sphere *, Memory> spheres;
+    Kokkos::View<int **, Kokkos::LayoutRight, Memory> pairs;
+    Kokkos::View<float *, Memory> grid;
+    I1 offsets, queries;
+    Kokkos::View<int, Memory> error;
+    V2 q, values;
+    V3 transforms, centers, jac;
+    I1 count;
+    I2 active;
+    V2::HostMirror host_q, host_values;
+    V3::HostMirror host_jac;
+    I1::HostMirror host_count;
+    I2::HostMirror host_active;
+    ilqr::Matrix values_matrix;             // rows x nodes
+    std::vector<ilqr::Matrix> jacobians;    // per node, rows x nv (top used)
+    std::vector<std::vector<int>> lists;    // per node, rows with a Jacobian
+    int nodes = 0;
+    bool ready = false, derivatives = false;
+
+    explicit Impl(const Configuration &c)
+    {
+        if (!Kokkos::is_initialized())
+        {
+            throw std::logic_error(
+                "initialize Kokkos before creating a device collision "
+                "constraint");
+        }
+        joints = decltype(joints)("robot joints", c.model.joints.size());
+        spheres = decltype(spheres)("local spheres", c.model.spheres.size());
+        pairs = decltype(pairs)("self pairs", c.pairs.size(), 2);
+        grid = decltype(grid)("sdf", c.grid ? c.grid->values().size() : 0);
+        offsets = I1("row offsets", c.offsets.size());
+        queries = I1("row queries", c.queries.size());
+        auto hj = Kokkos::create_mirror_view(joints);
+        auto hs = Kokkos::create_mirror_view(spheres);
+        auto hp = Kokkos::create_mirror_view(pairs);
+        auto hg = Kokkos::create_mirror_view(grid);
+        auto ho = Kokkos::create_mirror_view(offsets);
+        auto hq = Kokkos::create_mirror_view(queries);
+        for (std::size_t i = 0; i < c.model.joints.size(); ++i)
+            hj(i) = c.model.joints[i];
+        for (std::size_t i = 0; i < c.model.spheres.size(); ++i)
+            hs(i) = c.model.spheres[i];
+        for (std::size_t i = 0; i < c.pairs.size(); ++i)
+        {
+            hp(i, 0) = c.pairs[i].first;
+            hp(i, 1) = c.pairs[i].second;
+        }
+        if (c.grid)
+            for (std::size_t i = 0; i < c.grid->values().size(); ++i)
+                hg(i) = c.grid->values()[i];
+        for (std::size_t i = 0; i < c.offsets.size(); ++i)
+            ho(i) = c.offsets[i];
+        for (std::size_t i = 0; i < c.queries.size(); ++i)
+            hq(i) = c.queries[i];
+        Kokkos::deep_copy(joints, hj);
+        Kokkos::deep_copy(spheres, hs);
+        Kokkos::deep_copy(pairs, hp);
+        Kokkos::deep_copy(grid, hg);
+        Kokkos::deep_copy(offsets, ho);
+        Kokkos::deep_copy(queries, hq);
+        error = decltype(error)("collision status");
+    }
+    void resize(int n, const Configuration &c)
+    {
+        if (nodes == n)
+            return;
+        nodes = n;
+        const int rows = c.rows(), nv = c.model.nv;
+        q = V2("configurations", n, c.model.nq);
+        host_q = Kokkos::create_mirror_view(q);
+        transforms = V3("joint transforms", n, c.model.joints.size(), 12);
+        centers = V3("world centers", n, c.model.spheres.size(), 3);
+        values = V2("row values", n, rows);
+        host_values = Kokkos::create_mirror_view(values);
+        jac = V3("row jacobians", rows, n, nv); // slot-major
+        host_jac = Kokkos::create_mirror_view(jac);
+        count = I1("rows with jacobians", n);
+        host_count = Kokkos::create_mirror_view(count);
+        active = I2("rows with jacobians", n, rows);
+        host_active = Kokkos::create_mirror_view(active);
+        values_matrix.resize(rows, n);
+        jacobians.assign(n, ilqr::Matrix(rows, nv));
+        lists.assign(n, {});
+    }
+    Queries makeQueries(const Configuration &c) const
+    {
+        Queries out;
+        out.spheres = spheres;
+        out.pairs = pairs;
+        out.grid = grid;
+        out.centers = centers;
+        out.environment = bool(c.grid);
+        out.ns = c.model.spheres.size();
+        out.nx = out.environment ? c.grid->dimensions().x() : 0;
+        out.ny = out.environment ? c.grid->dimensions().y() : 0;
+        out.nz = out.environment ? c.grid->dimensions().z() : 0;
+        out.ox = out.environment ? c.grid->origin().x() : 0.;
+        out.oy = out.environment ? c.grid->origin().y() : 0.;
+        out.oz = out.environment ? c.grid->origin().z() : 0.;
+        out.voxel = out.environment ? c.grid->voxelSize() : 1.;
+        out.margin = 0.;
+        out.smoothing = 1.;
+        return out;
+    }
+    void check(int node, bool deriv) const
+    {
+        if (!ready || node < 0 || node >= nodes || (deriv && !derivatives))
+        {
+            throw std::logic_error(
+                "device collision constraint result unavailable for this "
+                "pass");
+        }
+    }
+};
+
+DeviceCollisionConstraint::DeviceCollisionConstraint(
+    DeviceRobotModel model, std::shared_ptr<const SdfGrid> grid,
+    std::vector<SphereDistanceFunction::Pair> pairs,
+    std::vector<std::vector<int>> groups, double sharpness, int state_size,
+    int offset)
+{
+    if (!Kokkos::is_initialized())
+    {
+        throw std::logic_error("initialize Kokkos before creating a device "
+                               "collision constraint");
+    }
+    validateDeviceModel(model, grid, pairs, 0., 1., state_size, offset);
+    if (!(sharpness > 0) || !std::isfinite(sharpness))
+    {
+        throw std::invalid_argument(
+            "collision constraint sharpness must be positive and finite");
+    }
+    auto c = std::make_shared<Configuration>();
+    c->model = std::move(model);
+    c->grid = std::move(grid);
+    c->pairs = std::move(pairs);
+    c->sharpness = sharpness;
+    c->state_size = state_size;
+    c->offset = offset;
+    const int outputs = c->outputs();
+    if (outputs < 1)
+    {
+        throw std::invalid_argument("collision constraint without queries");
+    }
+    if (groups.empty())
+    {
+        for (int i = 0; i < outputs; ++i)
+            groups.push_back({i});
+    }
+    c->offsets.push_back(0);
+    for (const auto &group : groups)
+    {
+        if (group.empty())
+        {
+            throw std::invalid_argument("empty collision constraint row");
+        }
+        for (int query : group)
+        {
+            if (query < 0 || query >= outputs)
+            {
+                throw std::invalid_argument(
+                    "collision constraint query index out of range");
+            }
+            c->queries.push_back(query);
+        }
+        c->offsets.push_back(c->queries.size());
+    }
+    _configuration = c;
+    _impl = std::make_unique<Impl>(*c);
+}
+DeviceCollisionConstraint::DeviceCollisionConstraint(
+    std::shared_ptr<const Configuration> c)
+    : _configuration(std::move(c)),
+      _impl(std::make_unique<Impl>(*_configuration))
+{
+}
+DeviceCollisionConstraint::~DeviceCollisionConstraint() = default;
+std::unique_ptr<ilqr::BatchedConstraint> DeviceCollisionConstraint::clone() const
+{
+    auto out = std::unique_ptr<DeviceCollisionConstraint>(
+        new DeviceCollisionConstraint(_configuration));
+    out->_threshold = _threshold;
+    return out;
+}
+int DeviceCollisionConstraint::stateSize() const
+{
+    return _configuration->state_size;
+}
+int DeviceCollisionConstraint::tangentSize() const
+{
+    return _configuration->model.nv;
+}
+int DeviceCollisionConstraint::rows() const
+{
+    return _configuration->rows();
+}
+void DeviceCollisionConstraint::setJacobianThreshold(double threshold)
+{
+    if (std::isnan(threshold))
+    {
+        throw std::invalid_argument("NaN Jacobian threshold");
+    }
+    _threshold = threshold;
+}
+ilqr::Input DeviceCollisionConstraint::values(int node) const
+{
+    _impl->check(node, false);
+    return _impl->values_matrix.col(node);
+}
+const std::vector<int> &DeviceCollisionConstraint::jacobianRows(int node) const
+{
+    _impl->check(node, true);
+    return _impl->lists[node];
+}
+ilqr::MatrixInput DeviceCollisionConstraint::jacobian(int node) const
+{
+    _impl->check(node, true);
+    return _impl->jacobians[node].topRows(_impl->lists[node].size());
+}
+DeviceCollisionStatistics DeviceCollisionConstraint::statistics() const
+{
+    std::lock_guard lock(_configuration->statistics->mutex);
+    return _configuration->statistics->value;
+}
+
+void DeviceCollisionConstraint::prepare(ilqr::MatrixInput states,
+                                        bool derivatives)
+{
+    const auto start = Clock::now();
+    const auto &c = *_configuration;
+    auto &w = *_impl;
+    w.ready = false;
+    const int n = states.cols(), nq = c.model.nq, nv = c.model.nv,
+              ns = c.model.spheres.size(), nj = c.model.joints.size(),
+              rows = c.rows();
+    if (n < 1 || states.rows() != c.state_size || !states.allFinite())
+    {
+        throw std::invalid_argument(
+            "invalid device collision constraint states");
+    }
+    for (const auto &joint : c.model.joints)
+    {
+        if (joint.type == DeviceRobotModel::FreeFlyer ||
+            joint.type == DeviceRobotModel::Continuous)
+        {
+            const int length = joint.type == DeviceRobotModel::FreeFlyer ? 4 : 2;
+            const int first = c.offset + joint.q + (length == 4 ? 3 : 0);
+            for (int node = 0; node < n; ++node)
+            {
+                if (std::abs(states.col(node).segment(first, length)
+                                 .squaredNorm() - 1.) > 1e-6)
+                {
+                    throw ilqr::EvaluationError(
+                        "device collision requires normalized joint "
+                        "configurations");
+                }
+            }
+        }
+    }
+    w.resize(n, c);
+    for (int node = 0; node < n; ++node)
+        for (int a = 0; a < nq; ++a)
+            w.host_q(node, a) = states(c.offset + a, node);
+    Kokkos::deep_copy(w.q, w.host_q);
+    Kokkos::deep_copy(w.error, 0);
+    runKinematics(w.joints, w.spheres, w.q, w.transforms, w.centers, n, nj, ns);
+
+    const auto joints = w.joints;
+    const auto spheres = w.spheres;
+    const auto transforms = w.transforms;
+    const auto centers = w.centers;
+    const auto offsets = w.offsets;
+    const auto row_queries = w.queries;
+    const auto values = w.values;
+    const auto jac = w.jac;
+    const auto count = w.count;
+    const auto active = w.active;
+    const auto error = w.error;
+    const Queries queries = w.makeQueries(c);
+    const double k = c.sharpness, threshold = _threshold;
+
+    // Row values: smooth minimum of the group's exact clearances.
+    Kokkos::parallel_for(
+        "collision constraint rows",
+        Kokkos::MDRangePolicy<Space, Kokkos::Rank<2>>({0, 0}, {n, rows}),
+        KOKKOS_LAMBDA(int node, int row) {
+            const int first = offsets(row), last = offsets(row + 1);
+            double m = 1e300;
+            for (int i = first; i < last; ++i)
+            {
+                Queries::Result r;
+                if (!queries.evaluate(node, row_queries(i), r, true))
+                {
+                    Kokkos::atomic_exchange(&error(), 1);
+                    return;
+                }
+                m = Kokkos::fmin(m, r.clear);
+            }
+            double value = m;
+            if (last - first > 1)
+            {
+                double sum = 0.;
+                for (int i = first; i < last; ++i)
+                {
+                    Queries::Result r;
+                    queries.evaluate(node, row_queries(i), r, true);
+                    sum += Kokkos::exp(-k * (r.clear - m));
+                }
+                value = m - Kokkos::log(sum) / k;
+            }
+            values(node, row) = value;
+        });
+
+    if (derivatives)
+    {
+        // Rows at or below the threshold, in increasing order, then their
+        // tangent Jacobians: one item per (row, joint), each writing the
+        // joint's own columns, so the result is deterministic.
+        Kokkos::parallel_for(
+            "collision constraint jacobians",
+            Kokkos::TeamPolicy<Space>(n, Kokkos::AUTO),
+            KOKKOS_LAMBDA(const Team &team) {
+                const int node = team.league_rank();
+                Kokkos::single(Kokkos::PerTeam(team),
+                               [&]()
+                               {
+                                   int used = 0;
+                                   for (int row = 0; row < rows; ++row)
+                                   {
+                                       if (values(node, row) <= threshold)
+                                       {
+                                           active(node, used++) = row;
+                                       }
+                                   }
+                                   count(node) = used;
+                               });
+                team.team_barrier();
+                const int used = count(node);
+                Kokkos::parallel_for(Kokkos::TeamThreadRange(team, used * nv),
+                                     [&](int item)
+                                     {
+                                         jac(item / nv, node, item % nv) = 0.;
+                                     });
+                team.team_barrier();
+                Kokkos::parallel_for(
+                    Kokkos::TeamThreadRange(team, used * (nj - 1)),
+                    [&](int item)
+                    {
+                        const int slot = item / (nj - 1),
+                                  joint = 1 + item % (nj - 1);
+                        const auto type = joints(joint).type;
+                        if (type == DeviceRobotModel::Fixed)
+                        {
+                            return;
+                        }
+                        const int row = active(node, slot);
+                        const int first = offsets(row), last = offsets(row + 1);
+                        // weights of the smooth minimum
+                        double m = 1e300;
+                        for (int i = first; i < last; ++i)
+                        {
+                            Queries::Result r;
+                            queries.evaluate(node, row_queries(i), r, true);
+                            m = Kokkos::fmin(m, r.clear);
+                        }
+                        double sum = 0.;
+                        for (int i = first; i < last; ++i)
+                        {
+                            Queries::Result r;
+                            queries.evaluate(node, row_queries(i), r, true);
+                            sum += Kokkos::exp(-k * (r.clear - m));
+                        }
+                        double cols[6] = {0., 0., 0., 0., 0., 0.};
+                        for (int i = first; i < last; ++i)
+                        {
+                            Queries::Result r;
+                            queries.evaluate(node, row_queries(i), r, true);
+                            const double weight =
+                                last - first > 1
+                                ? Kokkos::exp(-k * (r.clear - m)) / sum
+                                : 1.;
+                            if (weight < 1e-300)
+                            {
+                                continue;
+                            }
+                            const double g[3] = {weight * r.g[0],
+                                                 weight * r.g[1],
+                                                 weight * r.g[2]};
+                            jointColumns(joints, transforms, spheres, centers,
+                                         node, joint, r.i, g, 1., cols);
+                            if (!r.env)
+                            {
+                                jointColumns(joints, transforms, spheres,
+                                             centers, node, joint, r.other, g,
+                                             -1., cols);
+                            }
+                        }
+                        const int width =
+                            type == DeviceRobotModel::FreeFlyer ? 6 : 1;
+                        for (int col = 0; col < width; ++col)
+                        {
+                            jac(slot, node, joints(joint).v + col) = cols[col];
+                        }
+                    });
+            });
+    }
+
+    Kokkos::deep_copy(w.host_values, w.values);
+    int failed = 0;
+    Kokkos::deep_copy(failed, w.error);
+    if (failed)
+    {
+        throw ilqr::EvaluationError(
+            "device collision query failed (out of grid or nonfinite)");
+    }
+    for (int node = 0; node < n; ++node)
+        for (int row = 0; row < rows; ++row)
+            w.values_matrix(row, node) = w.host_values(node, row);
+    if (!w.values_matrix.allFinite())
+    {
+        throw ilqr::EvaluationError("nonfinite device collision clearance");
+    }
+    std::uint64_t download = std::uint64_t(n) * rows * sizeof(double);
+    if (derivatives)
+    {
+        Kokkos::deep_copy(w.host_count, w.count);
+        Kokkos::deep_copy(w.host_active, w.active);
+        // only the rows used: one strided copy of the leading slots
+        int most = 0;
+        for (int node = 0; node < n; ++node)
+            most = std::max(most, w.host_count(node));
+        if (most > 0)
+        {
+            // slot-major: the leading slots are one contiguous block
+            auto used = Kokkos::subview(w.jac, std::make_pair(0, most),
+                                        Kokkos::ALL(), Kokkos::ALL());
+            auto host_used = Kokkos::subview(
+                w.host_jac, std::make_pair(0, most), Kokkos::ALL(),
+                Kokkos::ALL());
+            Kokkos::deep_copy(host_used, used);
+        }
+        download += std::uint64_t(n) * (1 + rows + most * nv) * sizeof(int);
+        for (int node = 0; node < n; ++node)
+        {
+            const int used = w.host_count(node);
+            auto &list = w.lists[node];
+            list.resize(used);
+            auto &J = w.jacobians[node];
+            for (int slot = 0; slot < used; ++slot)
+            {
+                list[slot] = w.host_active(node, slot);
+                for (int col = 0; col < nv; ++col)
+                    J(slot, col) = w.host_jac(slot, node, col);
+            }
+            if (!J.topRows(used).allFinite())
+            {
+                throw ilqr::EvaluationError(
+                    "nonfinite device collision Jacobian");
+            }
+        }
+    }
+    w.derivatives = derivatives;
+    w.ready = true;
+    std::lock_guard lock(c.statistics->mutex);
+    auto &s = c.statistics->value;
+    s.value_batches += !derivatives;
+    s.derivative_batches += derivatives;
+    s.nodes += n;
+    s.upload_bytes += std::uint64_t(n) * nq * sizeof(double);
+    s.download_bytes += download;
+    s.prepare_ms += milliseconds(start);
 }
 } // namespace horizon::collision

@@ -8,6 +8,93 @@ void IterativeLQR::addEvaluationBatch(const ilqr::EvaluationBatch &batch)
     _evaluation_batches.push_back(batch.clone());
 }
 
+void IterativeLQR::setBatchedInequality(std::vector<int> indices,
+                                        const std::string &name,
+                                        const ilqr::BatchedConstraint &prototype,
+                                        const Eigen::VectorXd &lb,
+                                        const Eigen::VectorXd &ub, int offset)
+{
+    if (!hpipm_step())
+    {
+        throw std::invalid_argument(
+            "batched inequalities need ilqr.step_solver = hpipm");
+    }
+    validateIndices(indices);
+    const int rows = prototype.rows();
+    if (indices.empty() || name.empty() || _cost_map.count(name) ||
+        _constr_map.count(name) || _ineq_map.count(name) ||
+        prototype.stateSize() != _ns || offset < 0 ||
+        prototype.tangentSize() < 1 || offset > _nx - prototype.tangentSize() ||
+        lb.size() != rows || ub.size() != rows)
+    {
+        throw std::invalid_argument(
+            "invalid batched inequality dimensions, name, or indices");
+    }
+    if (!lb.allFinite() || !(ub.array() == inf).all())
+    {
+        throw std::invalid_argument(
+            "batched inequalities need finite lower and infinite upper bounds");
+    }
+    BatchedInequality reg;
+    for (auto &existing : _batched_ineq)
+    {
+        if (existing.name == name)
+        {
+            // re-registration keeps the softness
+            reg.soft_l1 = existing.soft_l1;
+            reg.soft_l2 = existing.soft_l2;
+        }
+    }
+    _batched_ineq.erase(
+        std::remove_if(_batched_ineq.begin(), _batched_ineq.end(),
+                       [&](const BatchedInequality &r) { return r.name == name; }),
+        _batched_ineq.end());
+    reg.batch = std::shared_ptr<ilqr::BatchedConstraint>(prototype.clone());
+    reg.name = name;
+    reg.indices = indices;
+    reg.node_to_batch.assign(_N + 1, -1);
+    for (std::size_t i = 0; i < indices.size(); ++i)
+    {
+        reg.node_to_batch[indices[i]] = i;
+    }
+    reg.lb = lb;
+    reg.ub = ub;
+    reg.offset = offset;
+    reg.batch->setJacobianThreshold(
+        std::isfinite(_ocp_qp_screening) ? lb.maxCoeff() + _ocp_qp_screening
+                                         : inf);
+    _constr_values[name].setConstant(rows, _N + 1,
+                                     std::numeric_limits<double>::quiet_NaN());
+    _batched_ineq.push_back(std::move(reg));
+}
+
+void IterativeLQR::prepare_batched_inequalities(const Eigen::MatrixXd &states,
+                                                bool derivatives)
+{
+    for (auto &reg : _batched_ineq)
+    {
+        reg.selected.resize(states.rows(), reg.indices.size());
+        for (std::size_t i = 0; i < reg.indices.size(); ++i)
+        {
+            reg.selected.col(i) = states.col(reg.indices[i]);
+        }
+        if (reg.valid && (reg.derivatives || !derivatives) &&
+            reg.prepared.size() == reg.selected.size() &&
+            reg.prepared == reg.selected)
+        {
+            continue;
+        }
+        reg.valid = false;
+        {
+            TIC(prepare_batched_inequalities);
+            reg.batch->prepare(reg.selected, derivatives);
+        }
+        reg.prepared = reg.selected;
+        reg.derivatives = derivatives;
+        reg.valid = true;
+    }
+}
+
 void IterativeLQR::setBatchedCost(std::vector<int> indices,
                                   const std::string &name,
                                   const ilqr::BatchedCost &prototype,
@@ -139,6 +226,7 @@ void IterativeLQR::prepareEvaluationBatches(const Eigen::MatrixXd &states,
     {
         batch->prepare(states, controls, _evaluation_contexts, derivatives);
     }
+    prepare_batched_inequalities(states, derivatives);
     for (auto &registration : _batched_costs)
     {
         if (registration.indices.empty())

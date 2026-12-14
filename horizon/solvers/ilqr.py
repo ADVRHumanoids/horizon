@@ -112,6 +112,10 @@ class SolverILQR(Solver):
         # print iteration statistics
         self.set_iteration_callback()
 
+        # Construction registered every function with the current nodes and
+        # bounds: the first solve need not rebuild them.
+        self._last_structure = self._structure_signature()
+
     def save(self):
         if self.function_manager is not None:
             raise NotImplementedError('Native function graphs cannot be saved as a CasADi-only problem')
@@ -302,21 +306,15 @@ class SolverILQR(Solver):
     
     
     def _initial_state_qp(self):
-        from ._native_problem import initial_state_qp_enabled
-        return initial_state_qp_enabled(self.opts)
+        """True when inequality constraints are QP rows: of node 0's QP
+        (ilqr.initial_state_qp) or of the structured QP (ilqr.step_solver = hpipm)."""
+        from ._native_problem import inequalities_enabled
+        return inequalities_enabled(self.opts)
 
-    @staticmethod
-    def _inequality_bounds(f):
-        """(node, lb, ub) of a constraint with inequality rows on node 0 or 1, else None."""
-        from ._native_problem import NativeCompilation
-        lower, upper = NativeCompilation._bounds(f)
-        if np.array_equal(lower, upper):
-            return None
-        nodes = [int(k) for k in f.getNodes()]
-        if nodes not in ([0], [1]):
-            raise ValueError(f"constraint '{f.getName()}': inequalities are supported on node 0 or node 1 "
-                             f"(ilqr.initial_state_qp), not on nodes {nodes}")
-        return nodes[0], lower[:, 0], upper[:, 0]
+    def _inequality_bounds(self, f):
+        """(nodes, lb, ub) of a constraint with inequality rows, else None."""
+        from ._native_problem import inequality_bounds
+        return inequality_bounds(f, self.opts)
 
     def _set_cost(self):
         
@@ -384,11 +382,11 @@ class SolverILQR(Solver):
             if outname == 'h' and self._initial_state_qp():
                 bounds = self._inequality_bounds(f)
                 if bounds is not None:
-                    node, lower, upper = bounds
+                    nodes, lower, upper = bounds
                     ineq_function = cs.Function(fname,
                                                 [self.x, self.u] + param_list, [value],
                                                 ['x', 'u'] + [p.getName() for p in param_list], ['h'])
-                    self.ilqr.setInequalityConstraint([node], ineq_function, lower, upper)
+                    self.ilqr.setInequalityConstraint(nodes, ineq_function, lower, upper)
                     self._problem_inequality_functions[fname] = (f, ineq_function)
                     continue
             l = cs.Function(fname,
@@ -416,8 +414,8 @@ class SolverILQR(Solver):
             if bounds is None:
                 raise ValueError(f"constraint '{function.getName()}' was an inequality of the "
                                  "QP and cannot become an equality between solves")
-            node, lower, upper = bounds
-            self.ilqr.setInequalityConstraint([node], compiled, lower, upper)
+            nodes, lower, upper = bounds
+            self.ilqr.setInequalityConstraint(nodes, compiled, lower, upper)
 
     def _set_param_values(self):
 

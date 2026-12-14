@@ -95,6 +95,27 @@ void bindIlqrPinocchio(py::module_ &m)
         py::arg("configuration_offset") = 0,
         "state_size: the solver state size when it stores more than q (0: nq);"
         " configuration_offset: where q starts in it.");
+    cls.def(
+        "deviceCollisionConstraint",
+        [](const PythonPinocchioModel &robot,
+           const std::vector<LinkSphere> &spheres,
+           const std::vector<std::pair<int, int>> &pairs,
+           std::shared_ptr<SdfGrid> grid,
+           const std::vector<std::vector<int>> &groups, double sharpness,
+           int state_size, int configuration_offset)
+        {
+            return std::make_shared<DeviceCollisionConstraint>(
+                exportDeviceRobot(*robot.model, SphereModel(spheres)),
+                std::move(grid), pairs, groups, sharpness, state_size,
+                configuration_offset);
+        },
+        py::arg("spheres"), py::arg("pairs"), py::arg("grid") = nullptr,
+        py::arg("groups") = std::vector<std::vector<int>>{},
+        py::arg("sharpness") = 200., py::arg("state_size") = 0,
+        py::arg("configuration_offset") = 0,
+        "Clearance rows on the device: queries are the SDF lookups of every "
+        "sphere (with a grid), then the pairs; each group of queries is one "
+        "row, their smooth minimum (one row per query without groups).");
 #endif
     cls.def(py::init<const std::string &>(), py::arg("urdf"))
         .def_property_readonly("nq",

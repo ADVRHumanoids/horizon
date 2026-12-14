@@ -1,6 +1,8 @@
 #pragma once
 #include "horizon/collision.h"
 #include <cstdint>
+#include <limits>
+#include <vector>
 
 namespace horizon::collision
 {
@@ -87,5 +89,43 @@ class DeviceCollisionCost final : public ilqr::BatchedCost
     explicit DeviceCollisionCost(std::shared_ptr<const Configuration>);
     std::shared_ptr<const Configuration> _configuration;
     std::unique_ptr<Impl> _impl;
+};
+/** Collision clearances as inequality rows of every node, on the device.
+ * Queries are the SDF lookups of every sphere (when a grid exists), then
+ * the sphere pairs, as in DeviceCollisionCost. Each row is a group of
+ * queries reduced by a smooth minimum, m - log(sum exp(-k (d - m))) / k
+ * with m the exact minimum and k the sharpness: one row per query when no
+ * groups are given, plain clearances for groups of one. Values of every row
+ * are downloaded; Jacobians (tangent coordinates) only of the rows at or
+ * below the Jacobian threshold.
+ */
+class DeviceCollisionConstraint final : public ilqr::BatchedConstraint
+{
+  public:
+    DeviceCollisionConstraint(DeviceRobotModel model,
+                              std::shared_ptr<const SdfGrid> grid,
+                              std::vector<SphereDistanceFunction::Pair> pairs,
+                              std::vector<std::vector<int>> groups = {},
+                              double sharpness = 200., int state_size = 0,
+                              int configuration_offset = 0);
+    ~DeviceCollisionConstraint();
+    std::unique_ptr<ilqr::BatchedConstraint> clone() const override;
+    int stateSize() const override;
+    int tangentSize() const override;
+    int rows() const override;
+    void setJacobianThreshold(double threshold) override;
+    void prepare(ilqr::MatrixInput states, bool derivatives) override;
+    ilqr::Input values(int node) const override;
+    const std::vector<int> &jacobianRows(int node) const override;
+    ilqr::MatrixInput jacobian(int node) const override;
+    DeviceCollisionStatistics statistics() const;
+
+  private:
+    struct Configuration;
+    struct Impl;
+    explicit DeviceCollisionConstraint(std::shared_ptr<const Configuration>);
+    std::shared_ptr<const Configuration> _configuration;
+    std::unique_ptr<Impl> _impl;
+    double _threshold = std::numeric_limits<double>::infinity();
 };
 } // namespace horizon::collision

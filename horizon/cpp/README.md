@@ -264,6 +264,126 @@ to round-off, and 7 of 11 cases track the moving target (6 for the
 position IK). Without a backend the velocity bound is only a penalty: at
 a 0.3 rad/s limit, joints reached 0.40 rad/s.
 
+## Structured QP step (HPIPM)
+
+`ilqr.step_solver = "hpipm"` replaces the Riccati backward pass with one
+structured QP per iteration, solved by HPIPM's interior point. The QP is
+the multiple-shooting linearization of every node, with:
+
+- the dynamics `dx+ = A dx + B du + d` (tangent space, defects included);
+- the costs' Gauss-Newton quadratization plus `hxx_reg`/`huu_reg`;
+- the equality constraints and the state equalities (a fixed initial
+  state included) as equality rows;
+- the inequalities registered with `setInequalityConstraint`, on any nodes;
+- the state and input bounds as hard rows: input bounds and the bounds of
+  Euclidean coordinates as HPIPM boxes, the others through the retraction.
+
+The step and the multipliers are written like the KKT solve's, so the line
+search, the merit function and the stopping criteria are unchanged. The
+inequality and bound violations enter the merit as an L1 term, weighted
+by the largest hard-row multiplier. In this mode the bound penalty (`rho`)
+is zero. The option needs the legacy globalization, no augmented
+Lagrangian, no RTI and no `ilqr.initial_state_qp`.
+
+`setInequalitySoftness(name, l1, l2)` makes an inequality's rows soft:
+HPIPM slacks with the cost `l1 v + l2 v^2 / 2` per violated row, scaled
+like the node's other costs (1/N on intermediate nodes). The penalty is
+part of the cost and not of the violation. An `l1` above the rows'
+multipliers is exact (the hard solution).
+
+When a QP with hard inequality rows fails, usually because the
+linearization of rows that the iterate violates is infeasible, the
+iteration retries *elastic*: the hard rows get L1 slacks of weight
+`ilqr.hpipm.elastic` (100; 0 disables the retry). The merit slope then
+credits only the violation the step removes. Larger weights (1e4) made
+HPIPM fail on these slacks. If both QPs fail, the iteration retries with a
+larger `hxx_reg`.
+
+The line search also rejects trials whose violation (constraints plus
+defects, as in the merit) exceeds max(10 h0, `ilqr.hpipm.violation_limit`),
+with h0 at the start of the solve (0.2). This is a filter method's ceiling.
+From a feasible start no row is active, so the multipliers that weigh the
+violation in the merit are small. A long first step then trades a large
+cost decrease for landing deep inside an obstacle or outside the support
+polygon, and from there no QP, elastic or not, could be solved.
+
+Other options:
+
+- `ilqr.hpipm.screening` (inf): rows of the inequalities with more slack
+  than this are left out of the QP. They still count in the violation, so
+  a step that violates one is shortened by the line search.
+- `ilqr.hpipm.mode` (`balance`; `speed_abs`, `speed` or `robust`).
+- `ilqr.hpipm.tolerance` (1e-8).
+- `ilqr.hpipm.max_iter` (50). A QP at the limit is still used when its
+  residuals are below 1e-6.
+- `ilqr.hpipm.regularization` (HPIPM's default primal regularization).
+- `ilqr.hpipm.warm_start` (0).
+- `ilqr.hpipm.arg.<name>`: any HPIPM interior-point argument, set after
+  the mode's defaults (e.g. `itref_corr_max`, `lq_fact`, `split_step`,
+  `ric_alg`, `mu0`, `reg_prim`; see `OcpQpSettings::arguments`).
+
+`getOcpQpInfo()` reports, for the last `solve()`:
+
+- calls, failures and elastic steps;
+- interior-point iterations, summed and the largest;
+- rows and active rows;
+- backend time, split into workspace allocation (and how many QPs
+  reallocated), copy-in, the interior-point solve and copy-out. From Python, with this option a Horizon constraint
+with `lb < ub` rows goes whole to the QP on all its nodes. Its bounds must
+be the same on every node.
+
+### Batched inequality rows (collision rows on the device)
+
+`setBatchedInequality(nodes, name, batch, lb, ub, tangent_offset=0)` adds
+state-only rows `lb <= g(x)`, with infinite `ub`, from an
+`ilqr::BatchedConstraint` (`include/ilqr/function.h`). It needs the HPIPM step.
+
+- One `prepare()` serves every node: the values of all rows, and with
+  derivatives the tangent Jacobians of only the rows within
+  `ilqr.hpipm.screening` of their bound.
+- The solver sets that threshold, so the rows the screening drops are never
+  differentiated.
+- The rows enter the QP, the violation and the merit as hard rows.
+- With `setInequalitySoftness(name, l1, l2)` they become slack rows instead.
+
+`horizon::collision::DeviceCollisionConstraint`
+(`include/horizon/device_collision.h`; Python:
+`PinocchioModel.deviceCollisionConstraint(spheres, pairs, grid, groups, sharpness)`)
+computes collision clearances with Kokkos:
+
+- Queries: one SDF clearance per sphere, then the sphere pairs.
+- `groups` turns each group of queries into one row. Each row is the
+  smooth minimum m − log Σ exp(−k (d − m)) / k of the group's queries, where
+  m is their exact minimum.
+- Kernels: batched forward kinematics, one row per (node, row), then the
+  Jacobians of the screened rows, each joint writing its own columns.
+- Jacobians are downloaded only for the screened rows.
+
+Example: Kyon's self-collision rows are 257 link pairs over 3234 sphere
+pairs. At 31 nodes the device rows take:
+
+| Pass | Time |
+|---|---|
+| Values | 0.6 ms |
+| Jacobians of the rows within 10 cm | 2.9 ms (about 20 rows per node) |
+| Jacobians of every row | 13.5 ms |
+
+The CPU rows took about 30 ms per linearization. On the reaching benchmark
+(`ilqr_hpipm_gpu`), iterations and solutions are identical to the CPU rows,
+with a 2.3–2.6× shorter solve; the QP backend is then most of each
+iteration. `horizon/tests/test_device_collision_rows.py` checks values and
+Jacobians against the CasADi rows and the HPIPM steps against the CPU rows.
+
+HPIPM 0.1.4 and BLASFEO 0.1.4.3 (BSD-2) are fetched at pinned tags and
+linked statically with `-DHORIZON_WITH_HPIPM=ON` (network access at
+configure time). With `HORIZON_ENABLE_AVX2` BLASFEO uses its Haswell
+kernels (AVX2 and FMA), otherwise generic C. `pyilqr.OcpQpSolver` exposes
+the wrapper, `ilqr/ocp_qp_solver.h`, on its own. `test_ocp_qp_hpipm.py`
+checks it against a direct KKT solve and on the KKT conditions;
+`test_ilqr_hpipm_step.py` checks the iLQR step against IPOPT on a double
+integrator around a disc, and against the Riccati step without
+inequalities.
+
 ## C++ formatting and linting
 
 From the repository root, check all C++ sources and headers with clang-format
