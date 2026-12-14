@@ -142,6 +142,51 @@ class HpipmStep(unittest.TestCase):
         for name in ("p", "v", "a"):
             np.testing.assert_allclose(results[1][name], results[0][name], atol=1e-8)
 
+    def test_eliminated_equalities_match_the_full_qp(self):
+        # equality rows removed before HPIPM (ilqr.hpipm.eliminate) against
+        # the same QPs with the rows passed to HPIPM: an input row (a basic
+        # input whose bound becomes a general row), a state row deferred
+        # through the dynamics, fixed inputs (equality boxes), with the
+        # obstacle rows and input bounds active. The histories include the
+        # merit weight mu_c, which uses the recovered multipliers.
+        for free_start in (False, True):
+            with self.subTest(free_start=free_start):
+                runs = []
+                for eliminate in (0, 1):
+                    problem = obstacle_problem(amax=1.)
+                    p, a = problem.getVariables("p"), problem.getVariables("a")
+                    problem.createConstraint("coupled", a[0] - 2 * a[1], nodes=range(5, 10))
+                    problem.createConstraint("via", p - np.array([1., .6]), nodes=15)
+                    a.setBounds([.3, .3], [.3, .3], nodes=2)
+                    if free_start:
+                        # the position at node 0 is part of the step, and the
+                        # rows sent back to node 0 fix two of its components
+                        p.setBounds([-1., -1.], [1., 1.], nodes=0)
+                        problem.createResidual("start", p, nodes=0)
+                    ok, sol, solver = solve(problem, ilqr_options(**{"ilqr.hpipm.eliminate": eliminate}))
+                    self.assertTrue(ok)
+                    history = [(h.cost, h.constraint_violation, h.step_length, h.mu_c)
+                               for h in solver.ilqr.getIterationHistory()]
+                    runs.append((sol, history))
+                (full, h_full), (reduced, h_reduced) = runs
+                self.assertEqual(len(h_full), len(h_reduced))
+                h_full, h_reduced = np.array(h_full), np.array(h_reduced)
+                np.testing.assert_allclose(h_reduced[:, 0], h_full[:, 0], rtol=1e-7)  # cost
+                np.testing.assert_allclose(h_reduced[:, 1], h_full[:, 1], rtol=1e-5, atol=1e-8)
+                np.testing.assert_allclose(h_reduced[:, 2], h_full[:, 2], rtol=1e-4, atol=1e-4)
+                # mu_c: at the converged iterate the multipliers are only
+                # determined to the QP tolerance (both paths move ~10% from
+                # tolerance 1e-8 to 1e-12)
+                np.testing.assert_allclose(h_reduced[:, 3], h_full[:, 3], rtol=1e-3)
+                for name in ("p", "v", "a"):
+                    # both stop on the merit derivative threshold
+                    np.testing.assert_allclose(reduced[name], full[name], atol=1e-5)
+                np.testing.assert_allclose(reduced["p"][:, 15], [1., .6], atol=1e-6)
+                np.testing.assert_allclose(reduced["a"][0, 5:10], 2 * reduced["a"][1, 5:10], atol=1e-6)
+                np.testing.assert_allclose(reduced["a"][:, 2], [.3, .3], atol=1e-9)
+                self.assertGreater(clearance(reduced)[1:].min(), -1e-6)
+                self.assertLess(np.abs(reduced["a"]).max(), 1. + 1e-6)
+
     def test_option_checks(self):
         with self.assertRaises(ValueError):
             Solver.make_solver("ilqr", obstacle_problem(), ilqr_options(**{"ilqr.enable_auglag": 1}))

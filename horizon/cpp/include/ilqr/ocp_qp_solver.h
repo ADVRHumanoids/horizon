@@ -108,6 +108,11 @@ class OcpQpSolver
     virtual ~OcpQpSolver() = default;
     virtual std::string name() const = 0;
     virtual OcpQpResult solve(const OcpQp &qp) = 0;
+    /** Solve into result, reusing its storage. */
+    virtual void solve(const OcpQp &qp, OcpQpResult &result)
+    {
+        result = solve(qp);
+    }
     /** Forget the warm start and the workspaces. */
     virtual void reset() = 0;
 };

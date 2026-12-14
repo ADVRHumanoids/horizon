@@ -244,6 +244,8 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
             }
             _ocp_qp_screening = value_or(opt, "ilqr.hpipm.screening",
                                          _ocp_qp_screening);
+            _ocp_qp_eliminate =
+                value_or(opt, "ilqr.hpipm.eliminate", int(_ocp_qp_eliminate));
             _ocp_qp_elastic =
                 value_or(opt, "ilqr.hpipm.elastic", _ocp_qp_elastic);
             if (!(_ocp_qp_elastic >= 0) || !std::isfinite(_ocp_qp_elastic))

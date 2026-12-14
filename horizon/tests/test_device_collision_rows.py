@@ -107,7 +107,11 @@ class DeviceCollisionRows(unittest.TestCase):
         from horizon.solvers import Solver
         robot, problem, _, context = rb.build(CASES["pillar"], "ilqr", "hard", 6, 1., device_rows=device_rows)
         opts = {**rb.ILQR_BASE, "ilqr.max_iter": iterations, "ilqr.n_threads": 1,
-                "ilqr.step_solver": "hpipm", "ilqr.hpipm.screening": .1}
+                "ilqr.step_solver": "hpipm", "ilqr.hpipm.screening": .1,
+                # with the equality rows eliminated the QPs break ties in
+                # directions without cost (huu_reg 0) by row order: compare
+                # the rows on the QPs with the equalities
+                "ilqr.hpipm.eliminate": 0}
         solver = Solver.make_solver(type="ilqr", prb=problem, opts=opts)
         solver.set_iteration_callback(lambda _: True)
         for name, (rows, margin) in context["rows"].items():

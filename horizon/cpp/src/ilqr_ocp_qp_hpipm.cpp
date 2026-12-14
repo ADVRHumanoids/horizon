@@ -117,6 +117,13 @@ class HpipmSolver final : public OcpQpSolver
 
     OcpQpResult solve(const OcpQp &qp) override
     {
+        OcpQpResult result;
+        solve(qp, result);
+        return result;
+    }
+
+    void solve(const OcpQp &qp, OcpQpResult &result) override
+    {
         const int N = static_cast<int>(qp.stages.size()) - 1;
         if (N < 0)
         {
@@ -124,8 +131,8 @@ class HpipmSolver final : public OcpQpSolver
         }
         check(qp);
         // per stage: nx nu nbx nbu ng ns nbxe nbue nge
-        std::vector<int> dims;
-        dims.reserve(9 * (N + 1));
+        auto &dims = _dims_scratch;
+        dims.clear();
         for (const auto &s : qp.stages)
         {
             int nbxe = 0, nbue = 0, nge = 0;
@@ -161,7 +168,6 @@ class HpipmSolver final : public OcpQpSolver
         d_ocp_qp_ipm_solve(&_qp, &_sol, &_arg, &_ws);
         const auto t3 = Clock::now();
 
-        OcpQpResult result;
         result.seconds_allocate = seconds(t0, t1);
         result.allocated = reallocated;
         result.seconds_fill = seconds(t1, t2);
@@ -179,7 +185,6 @@ class HpipmSolver final : public OcpQpSolver
         extract(qp, result);
         result.seconds_extract = seconds(t3, Clock::now());
         _has_solution = result.status != NAN_SOL;
-        return result;
     }
 
   private:
@@ -313,8 +318,8 @@ class HpipmSolver final : public OcpQpSolver
     void fill(const OcpQp &qp)
     {
         const int N = static_cast<int>(qp.stages.size()) - 1;
-        Eigen::VectorXd value, mask;
-        std::vector<int> idx;
+        auto &value = _value, &mask = _mask;
+        auto &idx = _idx;
         for (int k = 0; k <= N; k++)
         {
             const auto &s = qp.stages[k];
@@ -417,7 +422,7 @@ class HpipmSolver final : public OcpQpSolver
         result.yu.resize(N + 1);
         result.sl.resize(N + 1);
         result.su.resize(N + 1);
-        Eigen::VectorXd lower, upper;
+        auto &lower = _value, &upper = _mask;
         for (int k = 0; k <= N; k++)
         {
             const auto &s = qp.stages[k];
@@ -459,6 +464,9 @@ class HpipmSolver final : public OcpQpSolver
 
     OcpQpSettings _settings;
     std::vector<int> _dims;
+    // scratch kept between solves
+    std::vector<int> _dims_scratch, _idx;
+    Eigen::VectorXd _value, _mask;
     bool _has_solution = false;
     Buffer _dim_mem, _qp_mem, _sol_mem, _arg_mem, _ws_mem;
     d_ocp_qp_dim _dim{};

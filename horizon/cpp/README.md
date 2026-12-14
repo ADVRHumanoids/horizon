@@ -272,8 +272,8 @@ the multiple-shooting linearization of every node, with:
 
 - the dynamics `dx+ = A dx + B du + d` (tangent space, defects included);
 - the costs' Gauss-Newton quadratization plus `hxx_reg`/`huu_reg`;
-- the equality constraints and the state equalities (a fixed initial
-  state included) as equality rows;
+- the equality constraints, the state equalities (a fixed initial state
+  included) and fixed inputs as equality rows (see below);
 - the inequalities registered with `setInequalityConstraint`, on any nodes;
 - the state and input bounds as hard rows: input bounds and the bounds of
   Euclidean coordinates as HPIPM boxes, the others through the retraction.
@@ -290,6 +290,40 @@ HPIPM slacks with the cost `l1 v + l2 v^2 / 2` per violated row, scaled
 like the node's other costs (1/N on intermediate nodes). The penalty is
 part of the cost and not of the violation. An `l1` above the rows'
 multipliers is exact (the hard solution).
+
+HPIPM treats a general equality row as two inequalities with equal
+bounds. Their barrier terms make the factorization ill-conditioned, so
+each interior-point iteration needs the LQ factorization and iterative
+refinement, about 2-3x the cost of one without them. By default
+(`ilqr.hpipm.eliminate`, 1) the rows are removed before HPIPM with the
+Riccati pass's own constraint strategy, which needs only the dynamics and
+the rows:
+
+- backwards from node N, each stage collects the rows of the next stage
+  that the input could not satisfy, carried back through the dynamics,
+  with its own equality rows and fixed inputs;
+- a column-pivoted QR of their input block fixes as many input
+  components as its rank, `du = Kx dx + k + Z w`; the other components
+  `w` stay HPIPM inputs, with their bounds as boxes; bounds on the fixed
+  components become general rows;
+- the rest, state-only rows, go back one more node. At node 0 they fix
+  state components the same way (with a fixed initial state they must
+  already hold, as in the Riccati pass).
+
+The cost, the dynamics and the inequality rows are rewritten in `(dx, w)`.
+After the solve, the multipliers of the removed rows follow from the
+input stationarity of each stage (and the state stationarity at node 0),
+and are mapped back through the QR and the carried rows. They satisfy
+the full QP's KKT conditions to the solver tolerance. On two reaching
+probes (`shelf_slot-003`, `pillar-018`, 30 nodes), each interior-point
+iteration went from 0.85-0.98 ms to 0.30-0.49 ms. The soft formulation
+went from 16 to 8 ms per iLQR iteration, and the hard one with device rows
+from 25 to 16-17 ms, with the same iLQR iterations. The elimination costs
+about 1 ms per QP. With the rows gone, `ilqr.hpipm.arg.lq_fact=0` and
+`ilqr.hpipm.tolerance=1e-6` work as well (6.4-6.8 and 13.7 ms per
+iteration on the same probes); `speed` mode costs QP failures on the hard
+formulation. In directions that no cost weighs (`huu_reg` 0), the reduced
+and the full QP can pick different solutions within the solver tolerance.
 
 When a QP with hard inequality rows fails, usually because the
 linearization of rows that the iterate violates is infeasible, the
@@ -381,8 +415,9 @@ kernels (AVX2 and FMA), otherwise generic C. `pyilqr.OcpQpSolver` exposes
 the wrapper, `ilqr/ocp_qp_solver.h`, on its own. `test_ocp_qp_hpipm.py`
 checks it against a direct KKT solve and on the KKT conditions;
 `test_ilqr_hpipm_step.py` checks the iLQR step against IPOPT on a double
-integrator around a disc, and against the Riccati step without
-inequalities.
+integrator around a disc, against the Riccati step without
+inequalities, and the eliminated equality rows against the same QPs with
+the rows passed to HPIPM.
 
 ## C++ formatting and linting
 

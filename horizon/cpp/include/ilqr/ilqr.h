@@ -548,6 +548,14 @@ class IterativeLQR
     // with increased regularization.
     bool ocp_qp_solve();
     bool ocp_qp_attempt(bool elastic);
+    // Equality elimination (ilqr.hpipm.eliminate): the constraint-to-go
+    // strategy of the Riccati pass applied to the QP's equality rows, so
+    // that HPIPM sees none. Builds _ocp_qp_reduced from _ocp_qp; false when
+    // there is nothing to eliminate.
+    bool ocp_qp_eliminate();
+    // The reduced solution and multipliers in the layout of _ocp_qp.
+    void ocp_qp_recover(const ilqr::OcpQpResult &reduced,
+                        ilqr::OcpQpResult &full);
     bool has_inequality_rows() const;
     bool hpipm_step() const
     {
@@ -786,6 +794,50 @@ class IterativeLQR
     // structured-QP step (ilqr.step_solver = hpipm)
     std::unique_ptr<ilqr::OcpQpSolver> _ocp_qp_solver;
     ilqr::OcpQp _ocp_qp;
+    // Per stage of the equality elimination. Rows of the stage, in order:
+    // the incoming rows (state rows of the next stage, through the
+    // dynamics), its equality general rows, its equality input boxes; as
+    // C dx + D du = e.
+    struct OcpQpElimination
+    {
+        Eigen::MatrixXd C, D;
+        Eigen::VectorXd e;
+        int n_in = 0, n_eq_rows = 0;
+        std::vector<int> eq_boxes;  // positions in idxbu
+        std::vector<int> pruned;    // rows without input (go back as they are)
+        std::vector<int> decomposed; // the others
+        Eigen::MatrixXd Q;          // of the decomposed rows' input block
+        int rank = 0;
+        Eigen::MatrixXd Df;         // rank x nu, full row rank
+        Eigen::MatrixXd CfT;        // C of the eliminated rows, transposed
+        // rows sent to the previous stage (node 0: eliminated in its state),
+        // state rows in dx of this stage; source: pruned row index, or
+        // -1 - j for column j of the null part of Q
+        Eigen::MatrixXd Cout;
+        Eigen::VectorXd eout;
+        std::vector<int> out_source;
+        // dx = Tx v + px, du = Ku v + ku + Z w
+        Eigen::MatrixXd Tx, Ku, Z;
+        Eigen::VectorXd px, ku;
+        bool identity_x = true;
+        std::vector<int> w_of_u;  // input -> free input index, or -1
+        std::vector<int> x_rows;  // idxbx positions turned into general rows
+        std::vector<int> u_rows;  // idxbu positions turned into general rows
+        std::vector<int> u_boxes; // idxbu positions kept as boxes
+        // scratch, kept between iterations (the sizes mostly repeat)
+        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr, qr_x;
+        Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> cod;
+        std::vector<int> basic, free, basic_x, free_x, source, keep;
+        Eigen::MatrixXd Cd, Dd, G, Kx, Cb, Qx, Gx, ZB, GB;
+        Eigen::MatrixXd QT, RKu, ST, KST, RZ;
+        Eigen::VectorXd ed, kk, eb, residual, qr_work, qx, ru, shift;
+        Eigen::VectorXd g, muF, mu_dec, lambda, back;
+    };
+    std::vector<OcpQpElimination> _ocp_qp_elim;
+    ilqr::OcpQp _ocp_qp_reduced;
+    ilqr::OcpQpResult _ocp_qp_result, _ocp_qp_reduced_result;
+    bool _ocp_qp_eliminate = true;
+    std::vector<int> _ocp_qp_neq_rows; // equality general rows per stage
     OcpQpInfo _ocp_qp_info;
     // hard and soft inequality rows with more slack are left out of the QP
     double _ocp_qp_screening = std::numeric_limits<double>::infinity();
