@@ -15,6 +15,14 @@ up to K random arm configurations (single_node_ik.py --restarts); times and
 iterations then add up over the attempts. --restarts 0 for single solves.
 
   python qp_comparison.py [--modes offline online] [--jobs 4] [--json out.json]
+
+--dataset runs the cases of a generated dataset (reaching_dataset.py) and
+summarizes them per template; --plot draws, for the offline runs, the share
+of cases solved within a given solve time and within a given number of
+iterations (both summed over the attempts of a case):
+
+  python qp_comparison.py --modes offline --dataset data/reaching_v1.json \
+      --configs penalty soft+daqp hard+daqp hard+proxqp hard+osqp --plot solved.png
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +49,8 @@ def run(mode, name, formulation, options, args):
     with tempfile.NamedTemporaryFile(suffix=".json") as output:
         command = [sys.executable, str(HERE / "single_node_ik.py"), mode, "--all",
                    "--formulation", formulation, "--opts", json.dumps(options), "--json", output.name]
+        command += ["--dataset", args.dataset] if args.dataset else []
+        command += ["--pose"] if args.pose else []
         command += ["--iterations", str(args.iterations), "--repeat", str(args.repeat),
                     "--restarts", str(args.restarts), "--seed", str(args.seed)] if mode == "offline" else []
         try:
@@ -80,6 +90,75 @@ def summary(mode, name, results):
     return line
 
 
+def template_table(mode, by_config):
+    """Solved cases per template (rows) and configuration (columns)."""
+    names = list(by_config)
+    templates = list(dict.fromkeys(r.get("template", r["case"]) for r in next(iter(by_config.values()))))
+    lines = [f"{'template':<14}" + "".join(f"{n:>14}" for n in names)]
+    for template in templates + ["all"]:
+        cells = []
+        for n in names:
+            rows = [r for r in by_config[n] if template == "all" or r.get("template", r["case"]) == template]
+            cells.append(f"{sum(bool(r.get('success')) for r in rows)}/{len(rows)}")
+        lines.append(f"{template:<14}" + "".join(f"{c:>14}" for c in cells))
+    return "\n".join(lines)
+
+
+# Categorical slots of the dataviz reference palette (validated: CVD and
+# normal-vision separation pass; below 3:1 contrast on white, so every line
+# is also labelled at its end).
+SERIES_COLORS = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+TEXT, TEXT_SECONDARY, GRID = "#0b0b0b", "#6b6b6b", "#e7e7e7"
+
+
+def plot_solved(by_config, path, title):
+    """Share of cases solved within a solve time / a number of iterations."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    figure, axes = plt.subplots(1, 2, figsize=(13, 4.8), sharey=True, constrained_layout=True)
+    measures = (("time", 1e3, "solve time per case [ms], summed over restarts"),
+                ("iterations", 1, "iterations per case, summed over restarts"))
+    for ax, (key, scale, label) in zip(axes, measures):
+        everything = [scale*r[key] for results in by_config.values() for r in results if r.get("success")]
+        low, high = min(everything), max(everything)
+        ends = []
+        for color, (name, results) in zip(SERIES_COLORS, by_config.items()):
+            values = np.sort([scale*r[key] for r in results if r.get("success")])
+            share = 100*np.arange(1, len(values) + 1)/len(results)
+            # a step function from the left edge to the right edge of the panel
+            x = np.r_[low, values, high*1.6]
+            y = np.r_[0., share, share[-1] if len(share) else 0.]
+            ax.step(x, y, where="post", color=color, linewidth=2, label=name)
+            ends.append((y[-1], name, color))
+        # end labels, moved apart vertically where the curves end together
+        gap, placed = 6., []
+        for end, name, color in sorted(ends, reverse=True):
+            placed.append((min(end, placed[-1][0] - gap) if placed else end, end, name, color))
+        shift = max(0., -min(p[0] for p in placed)) if placed else 0.
+        for at, end, name, color in placed:
+            ax.annotate(f"{name} {end:.0f}%", (high*1.6, end), xytext=(high*2.4, at + shift),
+                        textcoords="data", va="center", fontsize=8, color=TEXT, annotation_clip=False,
+                        arrowprops=dict(arrowstyle="-", color=color, linewidth=1, shrinkA=0, shrinkB=0,
+                                            relpos=(0., .5)))
+        ax.set_xscale("log")
+        ax.set_xlim(low/1.2, high*1.6)
+        ax.set_xlabel(label, color=TEXT)
+        ax.grid(True, which="major", color=GRID, linewidth=.8)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(TEXT_SECONDARY)
+        ax.tick_params(colors=TEXT_SECONDARY, labelcolor=TEXT)
+    axes[0].set_ylabel("cases solved [%]", color=TEXT)
+    axes[0].set_ylim(0, 100)
+    axes[0].legend(loc="upper left", frameon=False, fontsize=9)
+    figure.suptitle(title, color=TEXT)
+    figure.savefig(path, dpi=150, facecolor="white")
+    plt.close(figure)
+
+
 def table(mode, by_config):
     names = list(by_config)
     cases = [r["case"] for r in next(iter(by_config.values()))]
@@ -111,9 +190,16 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--json", help="write every result to this file")
+    parser.add_argument("--dataset", help="cases of a generated dataset instead of the curated ones")
+    parser.add_argument("--pose", action="store_true", help="6D targets (cases of a --dataset)")
+    parser.add_argument("--configs", nargs="+", help="only these configurations (e.g. penalty hard+daqp)")
+    parser.add_argument("--plot", help="offline: plot the share of cases solved vs time and iterations")
     args = parser.parse_args()
 
-    jobs = [(mode, *config) for mode in args.modes for config in configurations(args.backends)]
+    selected = [c for c in configurations(args.backends) if not args.configs or c[0] in args.configs]
+    if args.configs and len(selected) != len(args.configs):
+        parser.error(f"unknown configurations in {args.configs}")
+    jobs = [(mode, *config) for mode in args.modes for config in selected]
     with ThreadPoolExecutor(args.jobs) as pool:
         outputs = list(pool.map(lambda job: run(*job, args), jobs))
     everything = [r for results in outputs if results for r in results]
@@ -129,7 +215,14 @@ def main():
         for name, results in by_config.items():
             print(summary(mode, name, results))
         print()
-        print(table(mode, by_config))
+        print(template_table(mode, by_config) if args.dataset else table(mode, by_config))
+        if args.plot and mode == "offline" and by_config:
+            count = len(next(iter(by_config.values())))
+            source = Path(args.dataset).name if args.dataset else "curated cases"
+            plot_solved(by_config, args.plot,
+                        f"Single-node IK, {count} cases ({source}), up to {args.restarts} restarts, "
+                        f"{args.iterations} iterations per attempt")
+            print(f"\nplot: {args.plot}")
 
 
 if __name__ == "__main__":

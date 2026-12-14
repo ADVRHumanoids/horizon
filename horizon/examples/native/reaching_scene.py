@@ -33,6 +33,42 @@ COLLISION_WEIGHT, SMOOTHING = 1e4, .005
 # joint posture towards the start, both per node.
 EFFORT_WEIGHT, POSTURE_WEIGHT = .5, 1.
 
+# 6D targets: the orientation residual is log3(R_target^T R_tool) [rad] scaled
+# to meters (ROTATION_SCALE m per rad), next to the position error; a target
+# counts as reached within REACHED_ANGLE (and the position tolerance).
+ROTATION_SCALE = .2
+REACHED_ANGLE = np.deg2rad(5.)
+
+
+def target_vector(case, pose=False):
+    """The target parameter's value: position, or position and orientation (7)."""
+    if not pose:
+        return np.asarray(case.target, float)
+    if case.orientation is None:
+        raise ValueError("this case has no target orientation (pose targets need a dataset: reaching_dataset.py)")
+    return np.r_[np.asarray(case.target, float), np.asarray(case.orientation, float)]
+
+
+def tool_residual(robot, q, target, pose=False):
+    """Tool error in meters: position (3), or position and scaled orientation (6)."""
+    import casadi as cs
+    if not pose:
+        return robot.framePositions([TOOL], q)[:, 0] - target
+    error = robot.framePoseError(TOOL, q, target)
+    return cs.vertcat(error[:3], ROTATION_SCALE*error[3:])
+
+
+def tool_errors(robot, q, target):
+    """(position error [m], orientation error [rad] or None) of configuration q;
+    target has 3 or 7 entries."""
+    target = np.asarray(target, float).ravel()
+    if target.size == 3:
+        tool = np.asarray(robot.framePositions([TOOL], q)).ravel()
+        return float(np.linalg.norm(tool - target)), None
+    error = np.asarray(robot.framePoseError(TOOL, q, target)).ravel()
+    return float(np.linalg.norm(error[:3])), float(np.linalg.norm(error[3:]))
+
+
 # ---------------------------------------------------------------- scenes ---
 @dataclass
 class Case:
@@ -41,6 +77,10 @@ class Case:
     reachable: bool = True
     note: str = ""
     start: str = "ready"  # or "folded": arms crossed, elbows 3 cm apart
+    template: str = ""    # generated cases (reaching_dataset.py): the curated case they perturb
+    # Tool orientation of a 6D target, quaternion (x, y, z, w) in world frame;
+    # datasets store the witness's (reachable by construction).
+    orientation: tuple = None
 
 
 def start_configuration(robot, start):

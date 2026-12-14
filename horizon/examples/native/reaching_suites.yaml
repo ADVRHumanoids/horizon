@@ -1,0 +1,30 @@
+# Generator config of the reaching datasets (reaching_dataset.py).
+#
+# Every template is a curated case of reaching_scene.CASES. A generated case
+# moves the template's obstacles and target together by `shift` (drawn
+# uniformly in the box [lower, upper], world frame, meters), then the target
+# alone by `jitter` (drawn uniformly in [-jitter, jitter]). A sample whose
+# start pose is closer than `start_clearance` to the obstacles is redrawn (up
+# to `draws` times); a case is kept only with a witness (see the script).
+format: 1
+seed: 0
+start_clearance: 0.03       # the environment margin of the IK
+draws: 50
+witness:
+  restarts: 30              # random arm configurations after the start pose
+  max_iterations: 100       # per attempt
+
+templates:
+  # free space: the target moves alone
+  free_near:   {count: 20, shift: [[-0.15, -0.30, -0.30], [0.20, 0.30, 0.30]]}
+  folded_near: {count: 20, shift: [[-0.15, -0.30, -0.30], [0.20, 0.30, 0.30]]}   # crossed arms at the start
+  free_floor:  {count: 20, shift: [[-0.20, -0.30, -0.05], [0.15, 0.30, 0.15]]}
+  free_high:   {count: 20, shift: [[-0.20, -0.30, -0.20], [0.15, 0.30, 0.10]]}
+  side:        {count: 20, shift: [[-0.15, -0.15, -0.30], [0.15, 0.10, 0.30]]}
+  behind:      {count: 20, shift: [[-0.15, -0.15, -0.25], [0.15, 0.15, 0.25]]}
+
+  # obstacles: the scene moves (shift), the target moves within it (jitter)
+  table_far:   {count: 20, shift: [[-0.10, -0.20, -0.15], [0.10, 0.20, 0.10]], jitter: [0.10, 0.30, 0.05]}
+  shelf_slot:  {count: 20, shift: [[-0.10, -0.20, -0.15], [0.10, 0.20, 0.15]], jitter: [0.08, 0.25, 0.06]}
+  pillar:      {count: 20, shift: [[-0.05, -0.15, 0.00], [0.10, 0.15, 0.00]], jitter: [0.08, 0.12, 0.30]}
+  under_bar:   {count: 20, shift: [[-0.05, -0.20, -0.10], [0.10, 0.20, 0.10]], jitter: [0.08, 0.30, 0.10]}

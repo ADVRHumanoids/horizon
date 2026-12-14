@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kyon reaching benchmark</title>
+<meta name="claude:search" content="Benchmark report for a quadruped robot arm reaching targets among obstacles: share of cases solved against solve time and iterations, for one-shot inverse kinematics and trajectory optimization, with position and full 6D pose targets. Interactive step charts with hover, per-template tables and rendered videos of solver iterates and optimized motions.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#dff1f7,#06222e);--panel:light-dark(#ffffff,#0b2d3b);--ink:light-dark(#06222e,#e6f4f8);--soft:light-dark(#4b6470,#9bb7c2);--rule:light-dark(#c9e2ea,#1d4555);--grid:light-dark(#e7eef1,#16394a);--hot:#ff2e7e}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:500;line-height:1.05;margin:0}
+h1{font-size:clamp(32px,4.4vw,52px);max-width:22ch}
+h2{font-size:clamp(24px,2.6vw,32px);margin-bottom:12px}
+h3{font-size:19px}
+p{max-width:70ch;margin:0 0 12px}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.panel{background:var(--panel)}
+.lede{font-size:17px;margin-top:16px;color:var(--soft)}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:24px;margin-top:32px;border-top:1px solid var(--rule);padding-top:20px}
+.fig b{display:block;font:500 clamp(30px,3.4vw,44px)/1 "Space Grotesk",sans-serif}
+.fig b.hot{color:var(--hot)}
+.fig span{color:var(--soft);font-size:14px}
+.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0 20px}
+.seg{display:inline-flex;border:1px solid var(--rule);border-radius:999px;padding:3px;background:var(--bg)}
+.seg button{font:600 15px Inter,sans-serif;color:var(--ink);background:none;border:0;border-radius:999px;min-height:44px;padding:0 18px;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--panel)}
+.seg button:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:28px}
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:320px;overflow:visible;touch-action:pan-y}
+.chart text{fill:var(--soft);font:12px Inter,sans-serif}
+.chart .lab{fill:var(--ink);font-size:12px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0 0 14px;padding:0;list-style:none;font-size:14px}
+.legend li{display:flex;align-items:center;gap:8px}
+.legend i{width:18px;height:3px;border-radius:2px}
+.legend i.dash{background:repeating-linear-gradient(90deg,currentColor 0 5px,transparent 5px 8px)!important}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--panel);border-radius:8px;padding:8px 10px;font-size:13px;line-height:1.4;white-space:nowrap;display:none;z-index:2}
+.tip i{display:inline-block;width:10px;height:3px;margin-right:6px;vertical-align:middle}
+.note{font-size:14px;color:var(--soft)}
+#timing-note{margin-top:24px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600}
+td.miss{color:var(--hot);font-weight:600}
+.cols{display:grid;gap:40px}
+.vids{display:grid;gap:40px}
+.case{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:16px;align-items:start}
+.case header{grid-column:1/-1}
+.case header p{margin:4px 0 0;color:var(--soft);font-size:15px}
+figure{margin:0}
+video{width:100%;aspect-ratio:4/3;background:#fff;border-radius:6px;display:block}
+figcaption{font-size:14px;color:var(--soft);margin-top:6px}
+ul.facts{padding-left:20px;max-width:75ch}
+ul.facts li{margin-bottom:6px}
+code{font-size:14px;overflow-wrap:anywhere}
+@media(max-width:600px){table{font-size:13px}}
+</style>
+</head>
+<body>
+<header class="band">
+ <div class="wrap">
+  <h1 id="headline">HEADLINE</h1>
+  <p class="lede" id="lede">LEDE</p>
+  <div class="figs" id="figs"></div>
+ </div>
+</header>
+
+<section class="band panel" id="solved">
+ <div class="wrap">
+  <h2>Share of cases solved</h2>
+  <p class="note">Each curve rises by one case when the method solves it; a case counts at the solve time and iteration count it took, restarts included. Cases a method never solves keep its curve below 100%. Point at a chart to read every method at that time or iteration count.</p>
+  <div class="controls">
+   <div class="seg" role="group" aria-label="Target">
+    <button id="t-position" aria-pressed="true">Position targets</button>
+    <button id="t-pose" aria-pressed="false">6D pose targets</button>
+   </div>
+  </div>
+  <ul class="legend" id="legend"></ul>
+  <div class="charts">
+   <div class="chart" id="c-time"><h3>Solve time</h3><svg id="s-time" role="img" aria-label="Share of cases solved against solve time"></svg><div class="tip"></div></div>
+   <div class="chart" id="c-iterations"><h3>Iterations</h3><svg id="s-iterations" role="img" aria-label="Share of cases solved against iterations"></svg><div class="tip"></div></div>
+  </div>
+  <p class="note" id="timing-note"></p>
+ </div>
+</section>
+
+<section class="band" id="tables">
+ <div class="wrap cols">
+  <div>
+   <h2>Per method</h2>
+   <div class="scroll"><table id="summary"></table></div>
+  </div>
+  <div>
+   <h2>Per template</h2>
+   <div class="scroll"><table id="templates"></table></div>
+  </div>
+ </div>
+</section>
+
+<section class="band panel" id="videos">
+ <div class="wrap">
+  <h2>Showcase cases</h2>
+  <p class="note">Left: the accepted iterates of one-shot IK (hard constraints, DAQP), every attempt from the start pose and then the random restarts; a grey path is an attempt that ended infeasible, a blue one feasible. These are iterates, not a motion. Right: the optimized motion, played at real time. Orange sphere and axes: the target pose. Red: obstacles.</p>
+  <div class="vids" id="vids"></div>
+ </div>
+</section>
+
+<section class="band" id="method">
+ <div class="wrap">
+  <h2>How the cases were made and judged</h2>
+  <ul class="facts" id="facts">
+   <li>Ten scene templates (free space near and far, floor, high, side, behind, a table, a shelf slot, a pillar, a bar to reach under). Each case shifts obstacles and target together by a random offset, and some templates jitter the target alone; a start pose closer than 3 cm to an obstacle is redrawn.</li>
+   <li>A case is kept only when a witness exists: hard-constrained IK (DAQP, up to 30 restarts) reached the target with every constraint met. So every case is reachable, and no method can be blamed for an impossible case; samples with no witness are dropped, not labelled unreachable.</li>
+   <li>The 6D target takes its orientation from the witness's tool orientation, so the full pose is reachable too. The orientation error enters the cost at 0.2 m per radian.</li>
+   <li>Solved means the tool within 1 cm of the target (and within 5° for 6D targets), 2 cm environment clearance, self-collision clearance, the centre of mass over the support polygon, feet fixed and joint limits held.</li>
+   <li>One-shot IK: a single-node iLQR with up to 100 iterations per attempt and up to 20 random restarts. Trajectory optimization: 30 nodes over 3 s, up to 500 iterations, no restarts.</li>
+   <li>Trajectory methods. <b>iLQR soft</b>: collisions as smoothed squared-hinge costs (on the GPU), a Riccati step. <b>iLQR soft + HPIPM</b>: the same costs, each step a structured QP (HPIPM) in which the joint and speed bounds are hard boxes instead of a quadratic penalty. <b>iLQR + HPIPM</b>: collision, support and joint-limit rows as hard inequalities of every node; each step is a structured QP solved by HPIPM. Rows with more than 10 cm of slack are left out of the QP, and an elastic retry handles infeasible QPs. The collision rows are evaluated on the GPU: values of all 344 rows per node, Jacobians only of the rows the QP keeps. <b>HPIPM slack</b>: the same rows as slacks with l1 and l2 penalties.</li>
+  </ul>
+  <p class="note" id="provenance"></p>
+ </div>
+</section>
+
+<script>
+{
+// The categorical palette in its validated order, assigned in drawing order
+// (IK methods, then trajectory methods), each hue with its dark-mode step.
+const COLORS = {"IK penalty":["#257de0","#338ced"],"IK soft+daqp":["#f47230","#e76624"],"IK hard+proxqp":["#00b894","#00a888"],"IK hard+daqp":["#f2a600","#d28e05"],"TO ilqr":["#ee7fac","#e24d8b"],"TO ilqr_soft_hpipm":["#008a17","#0aac23"],"TO ilqr_hpipm_gpu":["#6a4ce2","#9887ef"],"TO ilqr_hpipm_slack_gpu":["#ec4647","#eb6263"]};
+const NAMES = {"IK penalty":"IK, penalty","IK soft+daqp":"IK, soft + DAQP","IK hard+osqp":"IK, hard + OSQP","IK hard+proxqp":"IK, hard + ProxQP","IK hard+daqp":"IK, hard + DAQP","TO ilqr":"Trajectory, iLQR soft","TO ilqr_soft_hpipm":"Trajectory, iLQR soft + HPIPM","TO ilqr_hpipm_gpu":"Trajectory, iLQR + HPIPM","TO ilqr_hpipm_slack_gpu":"Trajectory, iLQR + HPIPM slack"};
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const $ = id => document.getElementById(id);
+const name = m => NAMES[m] || m;
+const color = m => COLORS[m] ? `light-dark(${COLORS[m][0]},${COLORS[m][1]})` : "#888";
+const ms = s => s < 1 ? `${+(s*1e3).toPrecision(2)} ms` : `${+s.toPrecision(2)} s`;
+const pct = (a, n) => `${Math.round(100*a/n)}%`;
+const median = v => v.length ? v[Math.floor((v.length - 1)/2)] : NaN;
+const quant = (v, q) => v.length ? v[Math.min(v.length - 1, Math.floor(q*v.length))] : NaN;
+let R = null, target = "position";
+const runs = () => R.runs.filter(r => r.target === target);
+
+function legend() {
+  $("legend").innerHTML = runs().map(r => `<li><i style="background:${color(r.method)};color:${color(r.method)}" class="${r.family==="TO"?"dash":""}"></i>${esc(name(r.method))}</li>`).join("");
+}
+
+function chart(key) {
+  const svg = $("s-" + key), box = $("c-" + key), tip = box.querySelector(".tip");
+  const W = svg.clientWidth, H = 320, narrow = W < 520;
+  const m = {l: 40, r: narrow ? 12 : 180, t: 10, b: 38};
+  const rs = runs(), field = key === "time" ? "times" : "iterations";
+  const all = rs.flatMap(r => r[field]).filter(v => v > 0);
+  if (!all.length) { svg.innerHTML = ""; return; }
+  const lo = Math.log10(Math.min(...all)/1.3), hi = Math.log10(Math.max(...all)*1.6);
+  const X = v => m.l + (Math.log10(Math.max(v, 10**lo)) - lo)/(hi - lo)*(W - m.l - m.r);
+  const Y = p => m.t + (1 - p)*(H - m.t - m.b);
+  const fmt = key === "time" ? ms : v => String(+v.toPrecision(2));
+  let g = "";
+  for (let p = 0; p <= 1.0001; p += .2) g += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(p)}" y2="${Y(p)}" stroke="var(--grid)"/><text x="${m.l - 6}" y="${Y(p) + 4}" text-anchor="end">${Math.round(p*100)}%</text>`;
+  for (let e = Math.ceil(lo); e <= hi; e++) {
+    const v = 10**e;
+    g += `<line x1="${X(v)}" x2="${X(v)}" y1="${m.t}" y2="${H - m.b}" stroke="var(--grid)"/><text x="${X(v)}" y="${H - m.b + 18}" text-anchor="middle">${fmt(v)}</text>`;
+  }
+  g += `<text x="${(m.l + W - m.r)/2}" y="${H - 2}" text-anchor="middle">${key === "time" ? "solve time per case, log scale" : "iterations per case, log scale"}</text>`;
+  const ends = [];
+  for (const r of rs) {
+    const v = r[field];
+    let d = `M${X(10**lo)},${Y(0)}`, y = 0;
+    v.forEach((x, i) => { d += `H${X(x)}V${Y((i + 1)/r.n)}`; y = (i + 1)/r.n; });
+    d += `H${X(10**hi)}`;
+    g += `<path d="${d}" fill="none" style="stroke:${color(r.method)}" stroke-width="2" ${r.family === "TO" ? 'stroke-dasharray="6 3"' : ""}/>`;
+    ends.push({y, r});
+  }
+  if (!narrow) {
+    ends.sort((a, b) => b.y - a.y);
+    let last = -Infinity;  // top to bottom, at least 15 px apart
+    for (const e of ends) last = e.at = Math.max(Y(e.y), last + 15);
+    const over = last - (H - m.b); if (over > 0) ends.forEach(e => e.at -= over);
+    for (const e of ends) g += `<line x1="${W - m.r}" y1="${Y(e.y)}" x2="${W - m.r + 12}" y2="${e.at}" style="stroke:${color(e.r.method)}"/><text class="lab" x="${W - m.r + 16}" y="${e.at + 4}">${esc(name(e.r.method).replace("Trajectory, ", "TO "))} ${pct(e.r.solved, e.r.n)}</text>`;
+  }
+  g += `<line class="cross" y1="${m.t}" y2="${H - m.b}" stroke="var(--ink)" stroke-width="1" visibility="hidden"/><rect x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${H - m.t - m.b}" fill="transparent"/>`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = g;
+  const cross = svg.querySelector(".cross");
+  const move = ev => {
+    const px = ev.clientX - svg.getBoundingClientRect().left;
+    if (px < m.l || px > W - m.r) { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; return; }
+    const v = 10**(lo + (px - m.l)/(W - m.l - m.r)*(hi - lo));
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    const rows = rs.map(r => ({r, k: r[field].filter(x => x <= v).length})).sort((a, b) => b.k - a.k);
+    tip.innerHTML = `<b>within ${esc(fmt(v))}${key === "iterations" ? " iterations" : ""}</b><br>` + rows.map(o => `<i style="background:${color(o.r.method)}"></i>${esc(name(o.r.method))}: ${o.k}/${o.r.n} (${pct(o.k, o.r.n)})`).join("<br>");
+    tip.style.display = "block";
+    const tw = tip.offsetWidth, left = px + 14 + tw > box.clientWidth ? px - 14 - tw : px + 14;
+    tip.style.left = Math.max(0, left) + "px"; tip.style.top = (svg.offsetTop + m.t + 8) + "px";
+  };
+  svg.onpointermove = move; svg.onpointerdown = move;
+  svg.onpointerleave = () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; };
+}
+
+function tables() {
+  const rs = runs();
+  $("summary").innerHTML = `<thead><tr><th>Method</th><th>Solved</th><th>Median time</th><th>90% time</th><th>Median it.</th></tr></thead><tbody>` +
+    rs.map(r => `<tr><td>${esc(name(r.method))}</td><td class="${r.solved < r.n ? "miss" : ""}">${r.solved}/${r.n}</td><td>${r.solved ? ms(median(r.times)) : "–"}</td><td>${r.solved ? ms(quant(r.times, .9)) : "–"}</td><td>${r.solved ? median(r.iterations) : "–"}</td></tr>`).join("") + "</tbody>";
+  const templates = [...new Set(rs.flatMap(r => Object.keys(r.templates)))];
+  $("templates").innerHTML = `<thead><tr><th>Template</th>${rs.map(r => `<th title="${esc(name(r.method))}">${esc(name(r.method).replace("Trajectory, ", "TO ").replace("IK, ", ""))}</th>`).join("")}</tr></thead><tbody>` +
+    templates.map(t => `<tr><td>${esc(t)}</td>${rs.map(r => { const c = r.templates[t] || [0, 0]; return `<td class="${c[0] < c[1] ? "miss" : ""}">${c[0]}/${c[1]}</td>`; }).join("")}</tr>`).join("") + "</tbody>";
+}
+
+function figures() {
+  const by = (m, t) => R.runs.find(r => r.method === m && r.target === t);
+  const f = [];
+  const n = R.runs[0]?.n;
+  f.push([n, `generated cases, ${R.templates} templates`]);
+  const ik = by("IK hard+daqp", "position"), ikp = by("IK hard+daqp", "pose");
+  if (ik) f.push([ms(median(ik.times)), `median IK solve, hard + DAQP, position, ${ik.solved}/${ik.n} solved`, true]);
+  if (ikp) f.push([ms(median(ikp.times)), `median IK solve, hard + DAQP, 6D pose, ${ikp.solved}/${ikp.n} solved`]);
+  for (const t of ["position", "pose"]) {
+    const a = by("TO ilqr_hpipm_slack_gpu", t) || by("TO ilqr", t);
+    if (a) f.push([pct(a.solved, a.n), `solved by ${name(a.method).replace("Trajectory, ", "trajectory ")}, ${t === "pose" ? "6D pose" : "position"}, median ${ms(median(a.times))}`]);
+  }
+  $("figs").innerHTML = f.map(([b, s, hot]) => `<div class="fig"><b class="${hot ? "hot" : ""}">${esc(b)}</b><span>${esc(s)}</span></div>`).join("");
+}
+
+function videos() {
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("vids").innerHTML = (R.videos || []).map(v => `<article class="case" id="v-${esc(v.case)}"><header><h3>${esc(v.case)}</h3><p>${esc(v.note || v.template)}; ${v.target === "pose" ? "6D pose" : "position"} target. IK: ${v.ik_info.success ? "feasible" : "not feasible"} after ${v.ik_info.attempts} attempt${v.ik_info.attempts > 1 ? "s" : ""}, ${v.ik_info.iterations} iterations${v.to_info ? `; trajectory: ${v.to_info.success ? "solved" : "not solved"} in ${v.to_info.iterations} iterations, ${ms(v.to_info.time)}` : ""}.</p></header>` +
+    `<figure><video src="${esc(v.ik)}" muted loop playsinline controls preload="metadata" ${reduce ? "" : "autoplay"}></video><figcaption>One-shot IK iterates</figcaption></figure>` +
+    (v.to ? `<figure><video src="${esc(v.to)}" muted loop playsinline controls preload="metadata" ${reduce ? "" : "autoplay"}></video><figcaption>${esc(name("TO " + (v.to_solver || "ilqr")))}, real time</figcaption></figure>` : "") + `</article>`).join("");
+}
+
+function draw() { legend(); chart("time"); chart("iterations"); tables(); }
+for (const t of ["position", "pose"]) $("t-" + t).onclick = () => {
+  target = t;
+  for (const u of ["position", "pose"]) $("t-" + u).setAttribute("aria-pressed", u === t);
+  draw();
+};
+const ro = new ResizeObserver(() => R && (chart("time"), chart("iterations")));
+fetch("report.json").then(r => r.json()).then(data => {
+  R = data;
+  R.templates = new Set(R.runs.flatMap(r => Object.keys(r.templates))).size;
+  if (!R.runs.some(r => r.target === "pose")) $("t-pose").disabled = true;
+  figures(); draw(); videos();
+  if (R.headline) $("headline").textContent = R.headline;
+  if (R.lede) $("lede").textContent = R.lede;
+  $("timing-note").textContent = R.timing || "";
+  $("provenance").textContent = R.provenance || "";
+  ro.observe($("s-time"));
+}).catch(e => { $("lede").textContent = "The results file did not load: " + e.message; });
+}
+</script>
+</body>
+</html>

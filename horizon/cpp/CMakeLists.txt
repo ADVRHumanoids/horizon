@@ -228,7 +228,7 @@ if(BUILD_TESTING)
     add_test(NAME pythonIlqrInterop COMMAND ${CMAKE_COMMAND} -E env
         "HORIZON_PYILQR_EXTENSION=$<TARGET_FILE:pyilqr>"
         "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1" "MPLBACKEND=Agg"
-        "${horizon_test_python}" -m unittest horizon.tests.test_ilqr_python_interop horizon.tests.test_ilqr_initial_state_qp horizon.tests.test_ocp_qp_hpipm horizon.tests.test_ilqr_hpipm_step horizon.tests.test_native_model horizon.tests.test_native_frame_kinematics horizon.tests.test_native_robot horizon.tests.test_native_problem horizon.tests.test_collision_helpers -v)
+        "${horizon_test_python}" -m unittest horizon.tests.test_ilqr_python_interop horizon.tests.test_ilqr_initial_state_qp horizon.tests.test_ocp_qp_hpipm horizon.tests.test_ilqr_hpipm_step horizon.tests.test_device_collision_rows horizon.tests.test_reaching_dataset horizon.tests.test_native_model horizon.tests.test_native_frame_kinematics horizon.tests.test_native_robot horizon.tests.test_native_problem horizon.tests.test_collision_helpers -v)
     set_tests_properties(pythonIlqrInterop PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." LABELS "python;ilqr" TIMEOUT 300)
 endif()

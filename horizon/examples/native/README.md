@@ -109,3 +109,64 @@ second; the default keeps it open.
 When the optional viewer dependencies are present at CMake configure time,
 `ctest --test-dir build -L visualization --output-on-failure` runs short,
 headless smoke tests for every enabled Python lesson.
+
+## Reaching datasets
+
+`reaching_dataset.py` generates reaching cases for the single-node IK
+benchmark from the curated scenes of `reaching_scene.py`, which serve as
+templates. A generated case shifts a template's obstacles and target
+together and then jitters the target alone (`reaching_suites.yaml` sets the
+ranges). A sample is redrawn while the start pose is closer than 3 cm to the
+obstacles. A case is kept only if a witness passes the benchmark's own
+feasibility test: a configuration found by the hard IK with DAQP, from the
+start pose and then from random arm configurations. Every stored case is
+therefore reachable by construction. Samples without a witness are dropped,
+not labelled unreachable, and the header counts them. Generation is
+deterministic (one random generator per case) and runs in parallel.
+
+The dataset is JSON. Its header records the format, the generator (version,
+commit, embedded config), the robot (URDF hash, q layout) and per-template
+statistics. A dataset refuses to load for another robot model, because its
+witnesses are configurations of the one it was generated for.
+`data/reaching_v1.json` holds 199 generated cases, and
+`data/reaching_curated.json` holds the 11 curated cases in the same format.
+
+    python reaching_dataset.py generate --output data/reaching_v1.json [--count N] [--templates pillar ...]
+    python reaching_dataset.py show data/reaching_v1.json
+    python single_node_ik.py offline --dataset data/reaching_v1.json --all --formulation hard \
+        --restarts 20 --opts '{"ilqr.initial_state_qp": "daqp"}'
+    python qp_comparison.py --modes offline --dataset data/reaching_v1.json --jobs 1 \
+        --configs penalty soft+daqp hard+daqp hard+proxqp hard+osqp --plot solved.png
+
+### 6D pose targets
+
+Each case also stores an orientation: the witness's tool orientation
+(quaternion x y z w), so the full pose is reachable as well. `--pose`, in
+`single_node_ik.py`, `qp_comparison.py` and `reaching_benchmark.py`, makes the
+target the 7-entry pose. The residual is the native `framePoseError`
+(position error and `log3` of the rotation error, checked against pinocchio
+and finite differences), with the rotation part scaled by 0.2 m/rad. A pose
+is reached within 1 cm and 5 degrees.
+
+### Trajectory optimization and the report
+
+`reaching_benchmark.py --dataset` runs the trajectory optimization (30 nodes,
+3 s) on the same cases. `reaching_report.py` collects the IK and trajectory
+results into one page (`index.html` with `report.json`): the share of cases
+solved against time and iterations, tables per method and per template, and
+videos rendered headless (`render_motion.py`, Open3D with EGL) of the IK
+iterates and the optimized motions.
+
+    python reaching_benchmark.py --dataset data/reaching_v1.json --pose --solvers ilqr --jobs 1 \
+        --json to_pose.json --save to_pose_runs
+    python reaching_report.py --dataset data/reaching_v1.json --out report \
+        --ik position=ik_position.json --ik pose=ik_pose.json \
+        --to position=to_position.json --to pose=to_pose.json \
+        --trajectories pose=to_pose_runs --videos pillar-018 shelf_slot-003 --video-target pose
+
+On `reaching_v1.json` (i7-12700): the hard IK with DAQP solved 199/199
+cases, at a median of 30 ms for position targets and 18 ms for pose targets.
+Trajectory iLQR, without restarts, solved 168 and 167 of 199. Most of its
+misses stop against an obstacle short of the target. IPOPT with hard
+constraints solved 59 and 74 of 199, nearly all of them at its 500-iteration
+cap.

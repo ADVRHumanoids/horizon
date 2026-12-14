@@ -41,7 +41,8 @@ import numpy as np
 
 from horizon.examples.native.reaching_benchmark import ILQR_BASE, _collision_terms
 from horizon.examples.native.reaching_scene import (
-    CASES, COM_MARGIN, FEET, POSTURE_WEIGHT, TOOL, URDF, make_scene, pose_metrics, start_configuration)
+    CASES, COM_MARGIN, FEET, POSTURE_WEIGHT, REACHED_ANGLE, ROTATION_SCALE, TOOL, URDF, make_scene, pose_metrics,
+    start_configuration, target_vector, tool_errors, tool_residual)
 
 TARGET_WEIGHT = 100.   # reach residual, as the benchmark's final tool error
 VELOCITY_LIMIT = 1.    # joint velocity limit of control "velocity" [rad/s]
@@ -62,11 +63,15 @@ class SingleNodeIK:
     fixed to the current configuration, the input is the velocity v (bounded
     by velocity_limit on the joints), q1 = q0 (+) v dt and the terms are on
     node 1; "hard" also makes the joint limits node-1 inequalities. The QP is
-    then over v (iLQR's first-input QP)."""
+    then over v (iLQR's first-input QP).
+
+    pose: a 6D target (position and the case's orientation): the target
+    parameter has 7 entries (position, quaternion x y z w) and the residual is
+    the frame pose error (orientation scaled by ROTATION_SCALE m/rad)."""
 
     def __init__(self, case, *, iterations=30, options=None, damping=DAMPING_WEIGHT,
                  posture=POSTURE_WEIGHT, formulation="soft", control="position", dt=.01,
-                 velocity_limit=VELOCITY_LIMIT):
+                 velocity_limit=VELOCITY_LIMIT, pose=False):
         if formulation == "hard" and (options or {}).get("ilqr.initial_state_qp", "none") == "none":
             raise ValueError("formulation 'hard' needs ilqr.initial_state_qp")
         from horizon.problem import Problem
@@ -111,11 +116,13 @@ class SingleNodeIK:
         feet0 = scene["feet0"]
         problem.createConstraint("feet", cs.vertcat(*[points[:, i]-feet0[i] for i in range(4)]), nodes=[node])
 
-        self.target = problem.createParameter("target", 3)
+        self.pose = pose
+        self.target = problem.createParameter("target", 7 if pose else 3)
         self.previous = problem.createParameter("q_previous", robot.nq)
-        self.target.assign(np.asarray(case.target, float))
+        self.target.assign(target_vector(case, pose))
         self.previous.assign(q0)
-        problem.createResidual("target", TARGET_WEIGHT*(points[:, 4]-self.target), nodes=[node])
+        error = tool_residual(robot, q, self.target, pose) if pose else points[:, 4] - self.target
+        problem.createResidual("target", TARGET_WEIGHT*error, nodes=[node])
         # Redundancy: stay near the previous configuration (a velocity cost,
         # the floating base penalized harder) and near the start posture.
         effort = np.ones(robot.nv)
@@ -200,9 +207,9 @@ class SingleNodeIK:
             return result
         best_q, best = q, evaluate(q, info)
         totals = {k: info[k] for k in ("time", "iterations", "qp_calls", "qp_failures", "qp_iterations", "qp_time")}
-        rank = lambda r: (not r["success"], r["tool_error"])
+        rank = lambda r: (not r["success"], r["tool_error"] + ROTATION_SCALE*(r.get("orientation_error") or 0.))
         attempts = 1
-        while not (best["success"] and best["tool_error"] < REACHED) and attempts <= restarts:
+        while not (best["success"] and reached(best)) and attempts <= restarts:
             q, info = self.solve(self.random_seed(rng), target, previous=previous, max_iterations=max_iterations,
                                  record=record)
             attempts += 1
@@ -250,30 +257,54 @@ class SingleNodeIK:
                        qp_iterations=qp["iterations"], qp_time=qp["seconds"], qp_rows=qp["rows"])
 
     def report(self, q, target):
+        """Feasibility metrics, tool_error [m] and, for a 7-entry (pose)
+        target, orientation_error [rad]."""
         result = pose_metrics(self.robot, self.scene, q)
-        result["tool_error"] = float(np.linalg.norm(self.tool(q) - target))
+        result["tool_error"], orientation = tool_errors(self.robot, q, target)
+        if orientation is not None:
+            result["orientation_error"] = orientation
         return result
 
 
 REACHED = .01  # tool error of a reached target [m]
 
 
+def slerp(a, b, s):
+    """Spherical interpolation of unit quaternions (x, y, z, w), shortest arc."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    dot = float(a @ b)
+    if dot < 0:
+        b, dot = -b, -dot
+    if dot > 1 - 1e-9:
+        q = a + s*(b - a)
+    else:
+        theta = np.arccos(dot)
+        q = (np.sin((1-s)*theta)*a + np.sin(s*theta)*b)/np.sin(theta)
+    return q/np.linalg.norm(q)
+
+
+def reached(r):
+    """Position within REACHED and, for a pose target, orientation within REACHED_ANGLE."""
+    return r["tool_error"] < REACHED and (r.get("orientation_error") is None or r["orientation_error"] < REACHED_ANGLE)
+
+
 def feasible(case, r, tolerance=2e-3):
     return bool(r["env"] > -tolerance and r["self"] > -tolerance and r["com"] > -tolerance
-                and r["feet"] < 1e-3 and r["limits"] < 5e-3 and (r["tool_error"] < REACHED or not case.reachable))
+                and r["feet"] < 1e-3 and r["limits"] < 5e-3 and (reached(r) or not case.reachable))
 
 
 # ---------------------------------------------------------------- offline ---
 def offline(case_name, options, iterations=30, visualize=False, formulation="soft", repeat=1,
-            restarts=0, seed=0):
+            restarts=0, seed=0, case=None, pose=False):
     """One solve from the start pose; with repeat > 1 the fastest of identical
     solves is reported (the first one also pays for first-call allocations).
     restarts > 0: SingleNodeIK.solve_with_restarts; times and iteration counts
-    then add up over the attempts."""
-    case = CASES[case_name]
-    ik = SingleNodeIK(case, iterations=iterations, options=options, formulation=formulation)
+    then add up over the attempts. case: the Case (default CASES[case_name]).
+    pose: a 6D target (the case's orientation too)."""
+    case = CASES[case_name] if case is None else case
+    ik = SingleNodeIK(case, iterations=iterations, options=options, formulation=formulation, pose=pose)
     q0 = ik.scene["q0"]
-    target = np.asarray(case.target)
+    target = target_vector(case, pose)
     q, info = ik.solve(q0, target)
     for _ in range(repeat - 1):
         _, again = ik.solve(q0, target)
@@ -281,7 +312,7 @@ def offline(case_name, options, iterations=30, visualize=False, formulation="sof
             info.update(time=again["time"], qp_time=again["qp_time"])
     q, best, totals, attempts = ik.solve_with_restarts(q0, target, restarts, np.random.default_rng(seed),
                                                        first=(q, info))
-    result = dict(case=case_name, **best)
+    result = dict(case=case_name, template=case.template or case_name, **best)
     if restarts:
         # The winning attempt's own figures, then the totals over all attempts.
         result.update(attempts=attempts, last_iterations=best["iterations"], last_time=best["time"], **totals)
@@ -293,24 +324,30 @@ def offline(case_name, options, iterations=30, visualize=False, formulation="sof
 
 # ----------------------------------------------------------------- online ---
 def online(case_name, options, duration=6., dt=.02, speed=.3, iterations_per_tick=1, damping=.3,
-           visualize=False, formulation="soft", control="position", velocity_limit=VELOCITY_LIMIT):
+           visualize=False, formulation="soft", control="position", velocity_limit=VELOCITY_LIMIT, case=None,
+           pose=False):
     """Closed-loop IK. The target leaves the tool at `speed` [m/s] along the
     straight line to the case's target; the controller never plans around an
     obstacle on that line, only reacts to it. control "velocity": each tick is
     one velocity-IK step of length dt (see SingleNodeIK)."""
-    case = CASES[case_name]
+    case = CASES[case_name] if case is None else case
     ik = SingleNodeIK(case, iterations=iterations_per_tick, options=options, damping=damping,
-                      formulation=formulation, control=control, dt=dt, velocity_limit=velocity_limit)
+                      formulation=formulation, control=control, dt=dt, velocity_limit=velocity_limit, pose=pose)
     q = ik.scene["q0"].copy()
-    start, goal = ik.tool(q), np.asarray(case.target, float)
-    length = np.linalg.norm(goal - start)
+    goal = target_vector(case, pose)
+    start = np.asarray(ik.robot.framePose(TOOL, q)).ravel()[:goal.size]  # position (and orientation)
+    length = max(np.linalg.norm(goal[:3] - start[:3]), 1e-9)
     # Converge once on the start (the first tick is not real time), then tick.
     ik.solve(q, start, max_iterations=30)
     log, history = [], [q]
     qp = dict(qp_calls=0, qp_failures=0, qp_iterations=0, qp_time=0.)
     for tick in range(int(duration/dt)):
         t = (tick+1)*dt
-        target = start + (goal - start)*min(1., speed*t/length)
+        # position along the line at `speed`, orientation by slerp at the same rate
+        s = min(1., speed*t/length)
+        target = start + (goal - start)*s
+        if pose:
+            target[3:] = slerp(start[3:], goal[3:], s)
         previous = q
         q, info = ik.solve(q, target, max_iterations=iterations_per_tick)
         for key in qp:
@@ -319,22 +356,28 @@ def online(case_name, options, duration=6., dt=.02, speed=.3, iterations_per_tic
         # largest joint velocity of the tick
         velocity = np.abs(np.asarray(ik.robot.difference(previous, q)).ravel()[6:]).max()/dt
         log.append(dict(t=t, time=info["time"], error=metrics["tool_error"], velocity=velocity,
+                        angle=metrics.get("orientation_error", 0.),
                         **{k: metrics[k] for k in ("env", "self", "com", "feet", "limits")}))
         history.append(q)
     final = ik.report(q, goal)
     times = np.array([row["time"] for row in log])
-    result = dict(case=case_name, ticks=len(log), median_ms=1e3*float(np.median(times)),
+    result = dict(case=case_name, template=case.template or case_name, ticks=len(log), median_ms=1e3*float(np.median(times)),
                   max_ms=1e3*float(times.max()),
                   tracking=float(np.max([row["error"] for row in log])),
                   final_error=final["tool_error"], env=min(r["env"] for r in log),
                   self=min(r["self"] for r in log), com=min(r["com"] for r in log),
                   feet=max(r["feet"] for r in log), limits=max(r["limits"] for r in log),
                   velocity=max(r["velocity"] for r in log), **qp)
-    result["success"] = bool(feasible(case, dict(result, tool_error=final["tool_error"]), 5e-3)
+    final_errors = dict(tool_error=final["tool_error"])
+    if pose:
+        result.update(final_orientation_error=final["orientation_error"],
+                      angle_tracking=float(max(r["angle"] for r in log)))
+        final_errors["orientation_error"] = final["orientation_error"]
+    result["success"] = bool(feasible(case, dict(result, **final_errors), 5e-3)
                              and result["tracking"] < .05)
     if visualize:
         from horizon.examples.native.visualization import visualize_robot
-        visualize_robot(ik.robot, URDF, np.column_stack(history), dt, visualize, target=goal)
+        visualize_robot(ik.robot, URDF, np.column_stack(history), dt, visualize, target=goal[:3])
     return result
 
 
@@ -345,9 +388,10 @@ def run(mode, case_name, args):
             raise ValueError("control 'velocity' is online only")
         if mode == "offline":
             return offline(case_name, extra, args.iterations, args.visualize and args, args.formulation,
-                           args.repeat, args.restarts, args.seed)
+                           args.repeat, args.restarts, args.seed, case=args.cases[case_name], pose=args.pose)
         return online(case_name, extra, args.duration, args.dt, args.speed, args.ticks, args.damping,
-                      args.visualize and args, args.formulation, args.control, args.velocity_limit)
+                      args.visualize and args, args.formulation, args.control, args.velocity_limit,
+                      case=args.cases[case_name], pose=args.pose)
     except Exception as exception:
         return dict(case=case_name, success=False, error=f"{type(exception).__name__}: {exception}")
     finally:
@@ -357,7 +401,11 @@ def run(mode, case_name, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("offline", "online"))
-    parser.add_argument("--case", default="free_near", choices=list(CASES))
+    parser.add_argument("--case", default="free_near", help="a case name (curated, or of --dataset)")
+    parser.add_argument("--pose", action="store_true",
+                        help="6D target: position and the case's orientation (cases of a --dataset)")
+    parser.add_argument("--dataset", help="cases of a generated dataset (reaching_dataset.py) instead of the "
+                                          "curated ones")
     parser.add_argument("--all", action="store_true", help="run every case")
     parser.add_argument("--iterations", type=int, default=30, help="offline iteration limit")
     parser.add_argument("--duration", type=float, default=6., help="online: simulated seconds")
@@ -382,11 +430,18 @@ def main():
     parser.add_argument("--viewer-port", type=int, default=8080)
     parser.add_argument("--visualization-seconds", type=float, default=0)
     args = parser.parse_args()
+    if args.dataset:
+        from horizon.examples.native.reaching_dataset import load_cases
+        args.cases = load_cases(args.dataset)
+    else:
+        args.cases = CASES
+    if not args.all and args.case not in args.cases:
+        parser.error(f"unknown case {args.case!r}")
 
     from horizon.solvers import pyilqr
     runtime = pyilqr.KokkosRuntime()  # the batched costs must not outlive it
     try:
-        results = [run(args.mode, name, args) for name in (CASES if args.all else [args.case])]
+        results = [run(args.mode, name, args) for name in (args.cases if args.all else [args.case])]
     finally:
         del runtime
     if args.json:
@@ -398,7 +453,9 @@ def main():
         elif args.mode == "offline":
             attempts = f" attempts={r['attempts']}" if "attempts" in r else ""
             print(f"{r['case']:<14} {'ok ' if r['success'] else 'FAIL'} it={r['iterations']:<3} "
-                  f"t={1e3*r['time']:6.1f}ms err={100*r['tool_error']:.2f}cm env={r['env']:.3f} "
+                  f"t={1e3*r['time']:6.1f}ms err={100*r['tool_error']:.2f}cm"
+                  + (f" rot={np.degrees(r['orientation_error']):.2f}deg" if "orientation_error" in r else "")
+                  + f" env={r['env']:.3f} "
                   f"self={r['self']:.3f} com={r['com']:.3f} feet={r['feet']:.1e} lim={r['limits']:.1e}{attempts}")
         else:
             print(f"{r['case']:<14} {'ok ' if r['success'] else 'FAIL'} tick median={r['median_ms']:.2f}ms "

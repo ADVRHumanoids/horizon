@@ -35,6 +35,8 @@ Show one case:
 Save every trajectory, then browse them in Viser (case and solver selectors):
   python reaching_benchmark.py --solvers ilqr ipopt_soft --save results --view
   python reaching_benchmark.py --view results          # a saved run, no solving
+On a generated dataset (reaching_dataset.py) instead of the curated cases:
+  python reaching_benchmark.py --dataset data/reaching_v1.json --solvers ilqr ipopt_hard --json out.json
 """
 import argparse
 import json
@@ -48,13 +50,18 @@ import numpy as np
 
 from horizon.examples.native.reaching_scene import (
     URDF, TOOL, FEET, SELF_MARGIN, ENV_MARGIN, COM_MARGIN, COLLISION_WEIGHT, SMOOTHING,
-    EFFORT_WEIGHT, POSTURE_WEIGHT, CASES, start_configuration, _sdf, _geometry, _self_clearance,
-    _link_groups, _soft_minimum, _support, pose_metrics, obstacle_meshes)
+    EFFORT_WEIGHT, POSTURE_WEIGHT, CASES, REACHED_ANGLE, start_configuration, target_vector, tool_errors,
+    tool_residual, _sdf, _geometry, _self_clearance,
+    _link_groups, _soft_minimum, _support, pose_metrics, obstacle_meshes, KS_SHARPNESS)
 
 # "kinematic": state q, input v, CoM inside the support polygon.
 # "dynamic": state (q, v), inputs (a, foot forces f), whole-body dynamics
 # through the unactuated base rows, unilateral normal forces instead of CoM.
 MODEL = "kinematic"
+# The cases to run: the curated ones, or those of --dataset.
+CASE_SET = CASES
+# --pose: 6D targets (position and the case's orientation; cases of a dataset).
+POSE = False
 ACCELERATION_WEIGHT = float(os.environ.get("BENCH_AW", .03))
 # Regularizes the internal foot forces (12 forces, 6 base-wrench rows): with
 # 1e-3 that nullspace is flat and the friction hinges crawl across it.
@@ -81,6 +88,26 @@ SOLVERS = {
                                     "ilqr.second_order_correction": True}),
     "ilqr_lm": ("ilqr", "soft", {"ilqr.globalization": "lm_merit", "ilqr.merit_weights": "global"}),
     "ilqr_filter": ("ilqr", "soft", {"ilqr.globalization": "filter_sqp", "ilqr.merit_weights": "global"}),
+    # The hard formulation with iLQR: every step a structured QP (HPIPM) with
+    # the collision and stability inequalities of every node and the joint
+    # and speed bounds as hard rows.
+    # Rows with more than 10 cm of slack are left out of each QP (screening).
+    "ilqr_hpipm": ("ilqr", "hard", {"ilqr.step_solver": "hpipm", "ilqr.hpipm.screening": .1}),
+    # The same rows as slacks: violations cost l1 v + l2 v^2 / 2 per node
+    # (l2 matches the soft formulation's squared hinge weight).
+    "ilqr_hpipm_slack": ("ilqr", "hard", {"ilqr.step_solver": "hpipm", "ilqr.hpipm.screening": .1,
+                                          "benchmark.soft_rows": (100., 2*COLLISION_WEIGHT)}),
+    # The same, with the collision rows evaluated on the device (Kokkos):
+    # all row values, and tangent Jacobians only of the rows the screening
+    # keeps, instead of the CasADi/native rows linearized on the CPU.
+    "ilqr_hpipm_gpu": ("ilqr", "hard", {"ilqr.step_solver": "hpipm", "ilqr.hpipm.screening": .1,
+                                        "benchmark.device_rows": True}),
+    "ilqr_hpipm_slack_gpu": ("ilqr", "hard", {"ilqr.step_solver": "hpipm", "ilqr.hpipm.screening": .1,
+                                              "benchmark.soft_rows": (100., 2*COLLISION_WEIGHT),
+                                              "benchmark.device_rows": True}),
+    # The soft formulation (same costs as "ilqr") with the HPIPM step: the
+    # joint and speed bounds become hard QP boxes instead of a penalty.
+    "ilqr_soft_hpipm": ("ilqr", "soft", {"ilqr.step_solver": "hpipm"}),
     "ipopt_soft": ("ipopt", "soft", {}),
     "ipopt_hard": ("ipopt", "hard", {}),
     # Gauss-Newton drops the constraint curvature; quasi-Newton keeps an estimate.
@@ -186,6 +213,144 @@ class BatchedCostNode:
         return value, (gradient @ D)[None, :], D.T @ hessian @ D
 
 
+class BatchedCostAll:
+    """A Kokkos DeviceCollisionCost over nodes 1..N as one scalar CasADi
+    function of the stacked configurations: one batched evaluation for all
+    nodes (BatchedCostNode makes one per node). Same values, coordinate
+    gradients and Gauss-Newton Hessians as BatchedCostNode, with the
+    block-diagonal Hessian pattern."""
+
+    def __init__(self, cost, robot, name, scales):
+        import casadi as cs
+        self.cost, self.robot = cost, robot
+        self.scales = np.asarray(scales, float)
+        self.nq, self.nv, self.n = robot.nq, robot.nv, len(scales)
+        self._rows, self._cols = np.triu_indices(self.nv)
+        self._cache = (None, None, None)
+        size, node = self.nq*self.n, self
+        self._hessian, self._zero = (None, None), cs.DM(size, 1)
+        block = cs.Sparsity.dense(self.nq, self.nq)
+        hessian_pattern = cs.diagcat(*[block]*self.n)
+
+        class Value(cs.Callback):
+            def __init__(self):
+                cs.Callback.__init__(self)
+                self.construct(name, {"enable_fd": False})
+            def get_n_in(self): return 1
+            def get_n_out(self): return 1
+            def get_sparsity_in(self, i): return cs.Sparsity.dense(size, 1)
+            def get_sparsity_out(self, i): return cs.Sparsity.dense(1, 1)
+            def eval(self, args): return [node._evaluate(args[0], 0)[0]]
+            def has_jacobian(self): return True
+            def get_jacobian(self, jname, inames, onames, opts):
+                self._jacobian = Gradient(jname)
+                return self._jacobian
+
+        class Gradient(cs.Callback):  # inputs Q, f; output df/dQ (1 x size)
+            def __init__(self, jname):
+                cs.Callback.__init__(self)
+                self.construct(jname, {"enable_fd": False})
+            def get_n_in(self): return 2
+            def get_n_out(self): return 1
+            def get_sparsity_in(self, i): return cs.Sparsity.dense(size, 1) if i == 0 else cs.Sparsity.dense(1, 1)
+            def get_sparsity_out(self, i): return cs.Sparsity.dense(1, size)
+            def eval(self, args): return [node._evaluate(args[0], 1)[1]]
+            # CasADi takes the Hessian's pattern from this, not from Hessian's
+            # outputs: without it the configuration block of the NLP Hessian is dense
+            def has_jac_sparsity(self, oind, iind): return True
+            def get_jac_sparsity(self, oind, iind, symmetric):
+                return hessian_pattern if iind == 0 else cs.Sparsity(size, 1)
+            def has_jacobian(self): return True
+            def get_jacobian(self, jname, inames, onames, opts):
+                self._hessian = Hessian(jname)
+                return self._hessian
+
+        class Hessian(cs.Callback):  # inputs Q, f, g; outputs dg/dQ (block diagonal), dg/df
+            def __init__(self, jname):
+                cs.Callback.__init__(self)
+                self.construct(jname, {"enable_fd": False})
+            def get_n_in(self): return 3
+            def get_n_out(self): return 2
+            def get_sparsity_in(self, i):
+                return [cs.Sparsity.dense(size, 1), cs.Sparsity.dense(1, 1), cs.Sparsity.dense(1, size)][i]
+            def get_sparsity_out(self, i): return hessian_pattern if i == 0 else cs.Sparsity(size, 1)
+            def eval(self, args):
+                # CasADi calls this once per derivative seed batch: assemble once per point
+                key = np.asarray(args[0]).tobytes()
+                if node._hessian[0] != key:
+                    node._hessian = (key, cs.DM(hessian_pattern, node._evaluate(args[0], 2)[2]))
+                return [node._hessian[1], node._zero]
+
+        self.function = Value()
+
+    def _evaluate(self, Q, derivatives):
+        """derivatives: 0 value, 1 and the gradient, 2 and the Hessian blocks."""
+        Q = np.asarray(Q, float).reshape(self.n, self.nq).T.copy()  # one column per node
+        key = Q.tobytes()
+        if self._cache[0] == key and self._cache[1] >= derivatives:
+            return self._cache[2]
+        norms = np.linalg.norm(Q[3:7], axis=0)
+        Q[3:7] /= norms
+        if not derivatives:
+            values = self.cost.evaluate(Q, False)[0]
+            result = (float(self.scales @ np.asarray(values).reshape(-1)),)
+        else:
+            values, gradients, hessians = self.cost.evaluate(Q, True)
+            value = float(self.scales @ np.asarray(values).reshape(-1))
+            D = self._chain(Q, norms)  # n x nv x nq
+            gradient = ((self.scales*np.asarray(gradients)).T[:, None, :] @ D).reshape(1, -1)
+            result = (value, gradient)
+            if derivatives > 1:
+                H = np.zeros((self.n, self.nv, self.nv))
+                H[:, self._rows, self._cols] = (self.scales*np.asarray(hessians)).T
+                H += np.triu(H, 1).transpose(0, 2, 1)
+                blocks = D.transpose(0, 2, 1) @ H @ D  # D'HD per node, symmetric: row- or column-major alike
+                result += (blocks.reshape(-1),)
+        self._cache = (key, derivatives, result)
+        return result
+
+    def _chain(self, Q, norms):
+        """Per node, d difference(q, q')/dq' chained through the quaternion
+        normalization; shared by the costs of one robot at one point."""
+        key = Q.tobytes() + norms.tobytes()
+        cached = getattr(self.robot, "_chain_cache", (None, None))
+        if cached[0] != key:
+            Ds = []
+            for k in range(Q.shape[1]):
+                q = Q[:, k]
+                D = self.robot.difference_jacobian(q)
+                D[:, 3:7] = D[:, 3:7] @ ((np.eye(4) - np.outer(q[3:7], q[3:7]))/norms[k])
+                Ds.append(D)
+            cached = self.robot._chain_cache = (key, np.stack(Ds))
+        return cached[1]
+
+
+def _ipopt_batched_costs(problem, robot, q, batched, n):
+    """IPOPT gets iLQR's batched collision costs as NLP-level costs, one
+    batched evaluation for all nodes. iLQR minimizes sum_{k<N} l_k/N + l_N:
+    Problem terms are scaled to match IPOPT, a raw batched cost is not.
+    BENCH_IPOPT_PER_NODE=1: the former per-node callbacks (BatchedCostNode)."""
+    import casadi as cs
+    robot.difference_jacobian = _difference_jacobian(robot)
+    scales = [1/n if k < n else 1. for k in range(1, n+1)]
+    wrappers = []
+    if os.environ.get("BENCH_IPOPT_PER_NODE"):
+        for name, cost in batched.items():
+            for k in range(1, n+1):
+                node = BatchedCostNode(cost, robot, f"{name}_{k}", scale=scales[k-1])
+                wrappers.append(node)
+                problem.createCost(f"{name}_{k}", node.function(q), nodes=[k])
+    else:
+        Q = cs.vec(q.getImpl(list(range(1, n+1))))
+        costs = []
+        for name, cost in batched.items():
+            wrapper = BatchedCostAll(cost, robot, name, scales)
+            wrappers.append(wrapper)
+            costs.append(wrapper.function(Q))
+        problem._nlp_scalar_costs = costs
+    problem._benchmark_wrappers = wrappers  # keep the callbacks alive
+
+
 def _difference_jacobian(robot):
     """d difference(q, q')/dq' at q' = q, from the native difference function."""
     neutral = robot.configuration_space.neutral()
@@ -198,9 +363,9 @@ def _difference_jacobian(robot):
 
 
 # ---------------------------------------------------------------- problem ---
-def build(case, backend, formulation, nodes, horizon):
+def build(case, backend, formulation, nodes, horizon, device_rows=False):
     if MODEL == "dynamic":
-        return build_dynamic(case, backend, formulation, nodes, horizon)
+        return build_dynamic(case, backend, formulation, nodes, horizon, device_rows)
     import casadi as cs
     from horizon.collision import environment_collision
     from horizon.problem import Problem
@@ -212,7 +377,7 @@ def build(case, backend, formulation, nodes, horizon):
     sdf = _sdf(case)
     n, dt = nodes, horizon/nodes
 
-    problem = Problem(N=n, abstract_casadi_type=cs.MX)
+    problem = Problem(N=n, abstract_casadi_type=cs.MX, thread_map_num=1)
     problem.setDt(dt)
     q = problem.createStateVariable("q", robot.nq)
     v = problem.createInputVariable("v", robot.nv)
@@ -235,9 +400,10 @@ def build(case, backend, formulation, nodes, horizon):
     posture[:6] = 0.
     problem.createIntermediateResidual("posture", posture*robot.difference(q0, q)/np.sqrt(2*n),
                                        nodes=range(1, n))
-    target = problem.createParameter("target", 3)
-    target.assign(np.asarray(case.target, float))
-    problem.createFinalResidual("target", 100*(points[:, 4]-target)/np.sqrt(2))
+    target = problem.createParameter("target", 7 if POSE else 3)
+    target.assign(target_vector(case, POSE))
+    error = tool_residual(robot, q, target, True) if POSE else points[:, 4] - target
+    problem.createFinalResidual("target", 100*error/np.sqrt(2))
 
     A, b = _support(robot, q0)
     stability = b - A @ robot.comPosition(q)[:2]
@@ -255,29 +421,37 @@ def build(case, backend, formulation, nodes, horizon):
                 margin=ENV_MARGIN, smoothing=SMOOTHING),
         }
         if backend == "ipopt":
-            robot.difference_jacobian = _difference_jacobian(robot)
-            wrappers = []
-            for name, cost in batched.items():
-                for k in range(1, n+1):
-                    # iLQR minimizes sum_{k<N} l_k/N + l_N: Problem terms are
-                    # scaled to match IPOPT, a raw batched cost is not.
-                    node = BatchedCostNode(cost, robot, f"{name}_{k}", scale=1/n if k < n else 1.)
-                    wrappers.append(node)
-                    problem.createCost(f"{name}_{k}", node.function(q), nodes=[k])
-            problem._benchmark_wrappers = wrappers  # keep the callbacks alive
+            _ipopt_batched_costs(problem, robot, q, batched, n)
         problem.createResidual("stability", 100*cs.fmax(COM_MARGIN - stability, 0), nodes=range(1, n+1))
     else:
-        inequalities = {
-            "self_collision": (_soft_minimum(_self_clearance(robot, q, full, pairs), _link_groups(full, pairs)),
-                               SELF_MARGIN),
-            "environment": (environment_collision(robot, q, upper, sdf), ENV_MARGIN),
-            "stability": (stability, COM_MARGIN),
-        }
+        inequalities = {"stability": (stability, COM_MARGIN)}
+        if device_rows:
+            batched = {}
+            rows = _device_rows(robot, full, upper, pairs, sdf)
+        else:
+            inequalities.update({
+                "self_collision": (_soft_minimum(_self_clearance(robot, q, full, pairs),
+                                                 _link_groups(full, pairs)), SELF_MARGIN),
+                "environment": (environment_collision(robot, q, upper, sdf), ENV_MARGIN)})
         for name, (value, margin) in inequalities.items():
             constraint = problem.createConstraint(name, value, nodes=range(1, n+1))
             constraint.setBounds(np.full(value.shape[0], margin), np.full(value.shape[0], np.inf))
     return robot, problem, (q, v), dict(q0=q0, full=full, upper=upper, pairs=pairs, sdf=sdf,
-                                         feet0=feet0, support=(A, b), batched=batched, nodes=n)
+                                         feet0=feet0, support=(A, b), batched=batched, nodes=n,
+                                         rows=rows if formulation != "soft" and device_rows else {})
+
+
+def _device_rows(robot, full, upper, pairs, sdf, state_size=0):
+    """The hard collision rows on the device: per link pair the smooth minimum
+    of its sphere-pair clearances, and one SDF clearance per sphere, with
+    their lower bounds (iLQR registers them as batched inequalities)."""
+    return {
+        "self_collision": (robot.raw.deviceCollisionConstraint(
+            spheres=full.native, pairs=pairs, groups=_link_groups(full, pairs),
+            sharpness=KS_SHARPNESS, state_size=state_size), SELF_MARGIN),
+        "environment": (robot.raw.deviceCollisionConstraint(
+            spheres=upper.native, pairs=[], grid=sdf, state_size=state_size), ENV_MARGIN),
+    }
 
 
 def _collision_terms(problem, robot, q, backend, formulation, full, upper, pairs, sdf, n,
@@ -323,7 +497,7 @@ def static_forces(robot, q0):
     return contact_equilibrium(robot, q0, FEET, selection)[selection.shape[1]:]
 
 
-def build_dynamic(case, backend, formulation, nodes, horizon):
+def build_dynamic(case, backend, formulation, nodes, horizon, device_rows=False):
     """Whole-body dynamics with point-foot forces (lesson 13's transcription)."""
     import casadi as cs
     from horizon.problem import Problem
@@ -336,7 +510,7 @@ def build_dynamic(case, backend, formulation, nodes, horizon):
     n, dt = nodes, horizon/nodes
     force0 = static_forces(robot, q0)
 
-    problem = Problem(N=n, abstract_casadi_type=cs.MX)
+    problem = Problem(N=n, abstract_casadi_type=cs.MX, thread_map_num=1)
     problem.setDt(dt)
     q = problem.createStateVariable("q", robot.nq)
     v = problem.createStateVariable("v", robot.nv)
@@ -393,16 +567,21 @@ def build_dynamic(case, backend, formulation, nodes, horizon):
         problem.createFinalConstraint("terminal_velocity", v)
     else:
         problem.createFinalResidual("terminal_velocity", TERMINAL_VELOCITY_WEIGHT*v/np.sqrt(2))
-    target = problem.createParameter("target", 3)
-    target.assign(np.asarray(case.target, float))
-    problem.createFinalResidual("target", 100*(positions[:, 4]-target)/np.sqrt(2))
+    target = problem.createParameter("target", 7 if POSE else 3)
+    target.assign(target_vector(case, POSE))
+    error = tool_residual(robot, q, target, True) if POSE else positions[:, 4] - target
+    problem.createFinalResidual("target", 100*error/np.sqrt(2))
 
-    batched = _collision_terms(problem, robot, q, backend, formulation, full, upper, pairs, sdf, n,
-                               state_size=robot.nq + robot.nv)
+    rows = {}
+    if device_rows and formulation != "soft":
+        batched, rows = {}, _device_rows(robot, full, upper, pairs, sdf, state_size=robot.nq + robot.nv)
+    else:
+        batched = _collision_terms(problem, robot, q, backend, formulation, full, upper, pairs, sdf, n,
+                                   state_size=robot.nq + robot.nv)
     A, b = _support(robot, q0)
     return robot, problem, (q, v), dict(q0=q0, full=full, upper=upper, pairs=pairs, sdf=sdf,
                                          feet0=feet0, support=(A, b), batched=batched, nodes=n,
-                                         force0=force0)
+                                         force0=force0, rows=rows)
 
 
 def verify(robot, context, case, qs, vs, horizon, samples=5, accelerations=None, forces=None):
@@ -419,12 +598,14 @@ def verify(robot, context, case, qs, vs, horizon, samples=5, accelerations=None,
     env, self_, com, feet = along["env"], along["self"], along["com"], nodes["feet"]
     defect = max(np.linalg.norm(robot.difference(np.asarray(robot.integrate(qs[:, k], dt*steps[:, k])).ravel(),
                                                  qs[:, k+1])) for k in range(steps.shape[1]))
-    tool = np.asarray(robot.framePositions([TOOL], qs[:, -1])).ravel()
+    tool_error, orientation_error = tool_errors(robot, qs[:, -1], target_vector(case, POSE))
     limits = nodes["limits"]
-    result = dict(tool_error=float(np.linalg.norm(tool - case.target)), env=float(env), self=float(self_),
+    result = dict(tool_error=tool_error, env=float(env), self=float(self_),
                   com=float(com), feet=float(feet), defect=float(defect), limits=float(limits),
                   speed=float(np.max(np.abs(vs))),
                   path=float(dt*np.sum(np.linalg.norm(steps[6:], axis=0))))
+    if orientation_error is not None:
+        result["orientation_error"] = orientation_error
     if forces is not None:
         normal = forces[2::3]
         tangential = np.hypot(forces[0::3], forces[1::3])
@@ -456,19 +637,29 @@ def run_single(case_name, solver_name, *args, **kwargs):
 def _run_single(case_name, solver_name, nodes, horizon, max_iterations, visualize=False, options=None,
                 save=None):
     from horizon.solvers import Solver
-    case = CASES[case_name]
+    case = CASE_SET[case_name]
     backend, formulation, extra = SOLVERS[solver_name]
     if True:
-        robot, problem, (q, v), context = build(case, backend, formulation, nodes, horizon)
         if backend == "ilqr":
             opts = {**ILQR_BASE, "ilqr.max_iter": max_iterations, "ilqr.n_threads": 1, **extra}
         else:
             opts = {**IPOPT_BASE, "ipopt.max_iter": max_iterations, **extra}
         opts.update(options or {})
+        device_rows = bool(opts.pop("benchmark.device_rows", False))
+        robot, problem, (q, v), context = build(case, backend, formulation, nodes, horizon,
+                                                device_rows=device_rows)
+        soft_rows = opts.pop("benchmark.soft_rows", None)
         built = time.perf_counter()
         solver = Solver.make_solver(type=backend, prb=problem, opts=opts)
         if backend == "ilqr":
             solver.set_iteration_callback(lambda _: True)
+            for name, (rows, margin) in context["rows"].items():
+                solver.ilqr.setBatchedInequality(list(range(1, context["nodes"]+1)), name, rows,
+                                                 np.full(rows.rows, margin), np.full(rows.rows, np.inf))
+            if soft_rows is not None:
+                for name in ("self_collision", "environment", "stability"):
+                    if name in problem.getConstraints() or name in context["rows"]:
+                        solver.ilqr.setInequalitySoftness(name, *soft_rows)
             for name, cost in context["batched"].items():
                 solver.ilqr.setBatchedCost(list(range(1, context["nodes"]+1)), name, cost)
         setup = time.perf_counter() - built
@@ -496,11 +687,13 @@ def _run_single(case_name, solver_name, nodes, horizon, max_iterations, visualiz
             qs, vs = solution["q"], solution["v"]
             if MODEL == "dynamic":
                 accelerations, forces = np.asarray(solution["a"]), np.asarray(solution["f"])
-        result = dict(case=case_name, solver=solver_name, converged=converged, error=error,
+        result = dict(case=case_name, template=case.template or case_name, solver=solver_name,
+                      converged=converged, error=error,
                       iterations=int(iterations), time=elapsed, setup=setup)
         result.update(verify(robot, context, case, np.asarray(qs), np.asarray(vs), horizon,
                              accelerations=accelerations, forces=forces))
         result["model"] = MODEL
+        result["pose"] = POSE
         result["success"] = success(case, result)
         result.update(nodes=nodes, horizon=horizon)
         if save is not None:
@@ -526,7 +719,8 @@ def success(case, r):
                 else r["com"] > -1e-3)
     feasible = (r["env"] > -1e-3 and r["self"] > -1e-3 and balanced and r["feet"] < 1e-3
                 and r["defect"] < 1e-4 and r["limits"] < BOUND_TOLERANCE and r["speed"] < 1 + BOUND_TOLERANCE)
-    return bool(feasible and (r["tool_error"] < .01 or not case.reachable))
+    reached = r["tool_error"] < .01 and r.get("orientation_error", 0.) < REACHED_ANGLE
+    return bool(feasible and (reached or not case.reachable))
 
 
 def _visualize(robot, case, context, qs, horizon, options):
@@ -559,7 +753,7 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
     data = {}
     for path in sorted(directory.glob("*__*.npz")):
         case, solver = path.stem.split("__")
-        if case not in CASES:
+        if case not in CASE_SET:
             continue
         result = json.loads(path.with_suffix(".json").read_text())
         trajectory = np.load(path)["q"]
@@ -567,7 +761,7 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
         data[case, solver] = (trajectory, result, tool)
     if not data:
         raise SystemExit(f"no saved trajectories in {directory}")
-    cases = [c for c in CASES if any(key[0] == c for key in data)]
+    cases = [c for c in CASE_SET if any(key[0] == c for key in data)]
     solvers = sorted({key[1] for key in data}, key=lambda s: list(SOLVERS).index(s) if s in SOLVERS else 99)
 
     server = viser.ViserServer(host=host, port=port)
@@ -594,11 +788,11 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
             handle.remove()
         handles.clear()
         case, solver = case_menu.value, solver_menu.value
-        for i, mesh in enumerate(obstacle_meshes(CASES[case])):
+        for i, mesh in enumerate(obstacle_meshes(CASE_SET[case])):
             handles.append(server.scene.add_mesh_simple(f"/obstacle/{i}", mesh.vertices, mesh.faces,
                                                         color=(200, 70, 70), opacity=.6))
         handles.append(server.scene.add_icosphere("/target", radius=.03, color=(240, 100, 35),
-                                                  position=tuple(CASES[case].target)))
+                                                  position=tuple(CASE_SET[case].target)))
         entry = data.get((case, solver))
         current["entry"] = entry
         if entry is None:
@@ -609,7 +803,7 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
                                                       (40, 150, 220), line_width=3))
         clock.max = r.get("horizon", 3.)
         status.content = (
-            f"**{case}** — {CASES[case].note}  \n"
+            f"**{case}** — {CASE_SET[case].note}  \n"
             f"{solver}: {'solved' if r['success'] else '**failed**'} · {r['iterations']} iterations · "
             f"{r['time']:.1f} s · tool error {100*r['tool_error']:.2f} cm  \n"
             f"clearance env {100*r['env']:.1f} cm · self {100*r['self']:.1f} cm · "
@@ -661,6 +855,8 @@ def _run_subprocess(args, case, solver):
     if args.save:
         command += ["--save", str(args.save)]
     command += ["--model", args.model]
+    command += ["--dataset", args.dataset] if args.dataset else []
+    command += ["--pose"] if args.pose else []
     started = time.perf_counter()
     try:
         output = subprocess.run(command, capture_output=True, text=True, timeout=args.timeout,
@@ -703,9 +899,11 @@ def report(results, cases, solvers):
 
 
 def main():
-    global MODEL
+    global MODEL, CASE_SET, POSE
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
+    parser.add_argument("--cases", nargs="+", help="case names (default: all, curated or of --dataset)")
+    parser.add_argument("--dataset", help="cases of a generated dataset (reaching_dataset.py)")
+    parser.add_argument("--pose", action="store_true", help="6D targets: position and the case's orientation")
     parser.add_argument("--solvers", nargs="+", default=list(SOLVERS), choices=list(SOLVERS))
     parser.add_argument("--nodes", type=int, default=30)
     parser.add_argument("--horizon", type=float, default=3.)
@@ -728,6 +926,14 @@ def main():
                              "or of DIR without solving")
     args = parser.parse_args()
     MODEL = args.model
+    POSE = args.pose
+    if args.dataset:
+        from horizon.examples.native.reaching_dataset import load_cases
+        CASE_SET = load_cases(args.dataset)
+    unknown = set(args.cases or []) - set(CASE_SET)
+    if unknown:
+        parser.error(f"unknown cases: {sorted(unknown)}")
+    args.cases = args.cases or list(CASE_SET)
 
     if isinstance(args.view, str):
         serve_gallery(args.view, args.viewer_host, args.viewer_port)
