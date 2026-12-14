@@ -58,6 +58,7 @@ class NlpsolSolver(Solver):
                     residuals.append(cs.vec(value))
                 else:
                     scalar_costs.append(cs.sum1(cs.vec(value)))
+            scalar_costs += [cs.MX(c) for c in getattr(self.prb, '_nlp_scalar_costs', ())]
             residual = cs.vertcat(*residuals)
             jac = cs.jacobian(residual, w)
             hess = 2 * cs.mtimes(jac.T, jac)
@@ -114,6 +115,10 @@ class NlpsolSolver(Solver):
                     fun_list.append(cs.sumsqr(fun_to_append[:]))
                 else:
                     raise Exception('wrong type of function found in fun_container')
+
+        # NLP-level scalar costs over several nodes' variables (e.g. one
+        # batched callback for all nodes), beside the per-node costs
+        fun_list += [cs.MX(c) for c in getattr(self.prb, '_nlp_scalar_costs', ())]
 
         # if it is empty, just set j to []
         j = cs.sum1(cs.veccat(*fun_list)) if fun_list else []

@@ -183,7 +183,12 @@ class AbstractFunction:
             self._fun_impl = None
         else:
             # mapping the function to use more cpu threads
-            self._fun_map = self._fun.map(num_nodes, 'thread', thread_map_num)
+            # thread_map_num 1: a serial map (a thread map spawns threads on
+            # every evaluation, which costs more than small node functions)
+            if thread_map_num == 1:
+                self._fun_map = self._fun.map(num_nodes, 'serial')
+            else:
+                self._fun_map = self._fun.map(num_nodes, 'thread', thread_map_num)
             # print('usedvar:')
             used_var_impl = self._getUsedVarImpl()
             # print('usedpar:')
