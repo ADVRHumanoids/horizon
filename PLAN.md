@@ -17,13 +17,13 @@ The tangent contracts, native tangent-output dynamics, CasADi perturbation deriv
 5. Compiled immutable graph dispatch/mapping plans and added tangent Jacobian products through cached wrappers. Ambient-product capability no longer vetoes compatible tangent coordinates; context replacement invalidates cached plan pointers.
 6. Specialized Pinocchio defect transport/application and product dispatch, retaining global rank certification and generic fallback near logarithm branch cuts.
 
-All solver comparisons and timings use **legacy line search**. Give Spot forward/contact dynamics (16/32 nodes) and Kyon kinematics/collision (30 nodes, collision on/off) equal weight. Record Release, profiling-disabled raw samples, warmups, setup, iterations, feasibility, trajectories, steps, multipliers, and accepted trials. Verify serial/two-thread and Riccati/KKT parity. Machine-dependent timing limits do not belong in CTest. The pre-existing managed `filter_sqp` failure is outside these acceptance gates.
+All solver comparisons and timings use **legacy line search**. Give Spot forward/contact dynamics (16/32 nodes) and Kyon kinematics/collision (30 nodes, collision on/off) equal weight. Record Release, profiling-disabled raw samples, warmups, setup, iterations, feasibility, trajectories, steps, multipliers, and accepted trials. Verify serial/two-thread and Riccati/KKT parity. Machine-dependent timing limits do not belong in CTest.
 
 ### Validation status and remaining work
 
 Completed: 15 relevant CTest suites, 24 managed legacy cases, the Python native/legacy interop suite, and the Kyon comparison/replay integration test. Complete serial/two-thread and Riccati/KKT traces agree within `7e-15`. Fully direct sweeps request no compatibility retractions/projections. Native combined ABA/contact kernels improved by about 16%/24%; complete-workload timing differences remain within observed baseline variability. Retained-memory and allocation tradeoffs, raw samples, and reproducible commands are in [the completion report](horizon/cpp/docs/tangent_completion_results.md).
 
-The pre-existing `filter_sqp` failure remains isolated outside the acceptance gates. Remaining work is limited to the explicitly deferred experiments below. The detailed architecture sections retain the contracts implemented by the completed phases.
+The `lm_merit` and `filter_sqp` globalizations were removed (December 2026); `ilqr.regularization = adaptive` replaces them. Remaining work is limited to the explicitly deferred experiments below. The detailed architecture sections retain the contracts implemented by the completed phases.
 
 ### Deferred experiments
 

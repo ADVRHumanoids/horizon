@@ -239,8 +239,7 @@ TEST_P(IlqrBounds, MatchesExhaustiveBoxQp)
     auto x = casadi::SX::sym("x"), u = casadi::SX::sym("u");
     horizon::IterativeLQR s(
         casadi::Function("dyn", {x, u}, {x + u}, {"x", "u"}, {"f"}), N,
-        {{"ilqr.globalization", strategy},
-         {"ilqr.stationarity_threshold", 1e-9},
+        {{"ilqr.regularization", strategy},
          {"ilqr.enable_auglag", 1},
          {"ilqr.use_kkt_solver", int(kkt)},
          {"ilqr.use_filter", int(filter)},
@@ -352,8 +351,7 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Combine(testing::Values(-1.3, .3, 1.4), testing::Bool(),
                      testing::Bool(), testing::Bool(),
                      testing::Values(std::string("legacy"),
-                                     std::string("lm_merit"),
-                                     std::string("filter_sqp"))));
+                                     std::string("adaptive"))));
 
 TEST(IlqrBounds, RejectsInvalidBoundsAndPenaltyOptions)
 {

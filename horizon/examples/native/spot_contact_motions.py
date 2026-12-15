@@ -299,7 +299,7 @@ def main():
 
     solver = Solver.make_solver("ilqr", problem, {
         "ilqr.hxx_reg": 0.0,
-        "ilqr.globalization": options.globalization,
+        "ilqr.regularization": options.regularization,
         "ilqr.max_iter": options.max_iterations,
         "ilqr.n_threads": options.threads,
         "ilqr.constraint_violation_threshold": 1e-6,

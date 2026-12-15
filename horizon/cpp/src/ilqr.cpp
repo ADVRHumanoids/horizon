@@ -165,25 +165,23 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
         throw std::invalid_argument(
             "invalid augmented Lagrangian penalty options");
     }
-    _globalization = value_or<std::string>(opt, "ilqr.globalization", "legacy");
-    if (_globalization != "legacy" && _globalization != "lm_merit" &&
-        _globalization != "filter_sqp")
+    // The lm_merit and filter_sqp globalizations were removed: only the
+    // line search remains. The option is still accepted for compatibility.
+    if (value_or<std::string>(opt, "ilqr.globalization", "legacy") != "legacy")
     {
         throw std::invalid_argument(
-            "ilqr.globalization must be legacy, lm_merit, or filter_sqp");
+            "ilqr.globalization must be legacy (lm_merit and filter_sqp were "
+            "removed; see ilqr.regularization = adaptive)");
     }
-    for (auto &dynamics : _dyn)
     {
-        dynamics.defect_jacobian = _globalization != "legacy";
-    }
-    _damping = value_or(opt, "ilqr.globalization_damping", 1e-3);
-    _stationarity_threshold =
-        value_or(opt, "ilqr.stationarity_threshold", 1e-6);
-    if (!std::isfinite(_damping) || _damping < 1e-12 || _damping > 1e12 ||
-        !std::isfinite(_stationarity_threshold) || _stationarity_threshold <= 0)
-    {
-        throw std::invalid_argument(
-            "invalid globalization damping or stationarity tolerance");
+        const auto regularization =
+            value_or<std::string>(opt, "ilqr.regularization", "legacy");
+        if (regularization != "legacy" && regularization != "adaptive")
+        {
+            throw std::invalid_argument(
+                "ilqr.regularization must be legacy or adaptive");
+        }
+        _adaptive_regularization = regularization == "adaptive";
     }
     _use_kkt_solver = value_or(opt, "ilqr.use_kkt_solver", 0);
     {
@@ -200,12 +198,11 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
                 throw std::invalid_argument(
                     "ilqr.use_kkt_solver contradicts ilqr.step_solver = hpipm");
             }
-            if (_globalization != "legacy" || _enable_auglag || _rti)
+            if (_enable_auglag || _rti)
             {
                 throw std::invalid_argument(
-                    "ilqr.step_solver = hpipm needs the legacy globalization, "
-                    "no augmented Lagrangian (bounds are hard QP rows) and "
-                    "no RTI");
+                    "ilqr.step_solver = hpipm needs no augmented Lagrangian "
+                    "(bounds are hard QP rows) and no RTI");
             }
             if (_qp_solver)
             {
@@ -330,11 +327,6 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
             "ilqr.merit_weights must be global or node");
     }
     _node_merit_weights = merit_weights == "node";
-    if (_node_merit_weights && _globalization != "legacy")
-    {
-        throw std::invalid_argument(
-            "ilqr.merit_weights = node requires the legacy globalization");
-    }
     if (auto it = opt.find("ilqr.exact_residual_hessian"); it != opt.end())
     {
         std::visit(
@@ -1557,17 +1549,6 @@ bool IterativeLQR::solve(int max_iter)
     // clear filter
     _it_filt.clear();
 
-    _global_filter.clear();
-    _global_mu = 0;
-    _global_inner_stationarity =
-        std::max(_stationarity_threshold, std::sqrt(_auglag_inner_tolerance));
-    _filter_violation_limit = std::max(
-        10 * (_fp_res->constraint_violation + _fp_res->defect_norm), 1.0);
-    if (_globalization != "legacy" && (!_enable_line_search || _rti))
-    {
-        throw std::invalid_argument(
-            "new globalization requires line search and non-RTI mode");
-    }
     // reset counters
     _fp_accepted = 0;
 
@@ -1580,55 +1561,6 @@ bool IterativeLQR::solve(int max_iter)
 
         // compute linear-quadratic mdoel
         linearize_quadratize();
-
-        if (_globalization != "legacy")
-        {
-            prepareGlobalization();
-            if (_fp_res->constraint_violation <=
-                    _constraint_violation_threshold &&
-                _fp_res->defect_norm <= _defect_norm_threshold &&
-                _global_model->stationarity <=
-                    std::max(
-                        _stationarity_threshold,
-                        _enable_auglag ? _global_inner_stationarity *
-                                (1 + std::sqrt(std::abs(_global_model->cost)))
-                                       : 0.))
-            {
-                _fp_res->step_length = 0;
-                _fp_res->merit_der = 0;
-                _fp_res->merit =
-                    _global_model->cost + _global_mu * _global_model->violation;
-                _fp_res->rho = _rho;
-                if (auglag_update())
-                {
-                    _global_inner_stationarity =
-                        std::max(_stationarity_threshold,
-                                 .1 * _global_inner_stationarity);
-                    _global_filter.clear();
-                    continue;
-                }
-                if (_global_model->stationarity <= _stationarity_threshold &&
-                    should_stop())
-                {
-                    if (_enable_auglag)
-                    {
-                        auglag_update_multipliers();
-                    }
-                    _fp_res->accepted = true;
-                    _fp_res->acceptance_reason = "stationary";
-                    _fp_res->predicted_reduction = _fp_res->actual_reduction =
-                        0;
-                    report_result(*_fp_res);
-                    _fp_res_history.push_back(*_fp_res);
-                    return true;
-                }
-            }
-            if (!globalizationStep())
-            {
-                return false;
-            }
-            continue;
-        }
 
         // solve kkt
         if (_use_kkt_solver)
@@ -1704,10 +1636,6 @@ bool IterativeLQR::solve(int max_iter)
         }
     }
 
-    if (_globalization != "legacy")
-    {
-        _fp_res->acceptance_reason = "iteration_limit";
-    }
     if (!_rti)
     {
         // Real-time iterations hit the limit by design on every call.
@@ -2172,10 +2100,6 @@ void IterativeLQR::Dynamics::linearize(VecConstRef x, VecConstRef u,
         space->difference(xnext, prediction, gap);
         if (space->analyticalDefect(xnext, prediction, gap, d))
         {
-            if (defect_jacobian)
-            {
-                space->differenceJacobians(xnext, prediction, Dfrom, Dto);
-            }
             space->applyDefectTransport(xnext, prediction, gap, transport,
                                         localA, localB);
             return;

@@ -31,11 +31,6 @@ bool IterativeLQR::backward_pass_attempt()
 
     // regularize final cost
     _value.back().S.diagonal().array() += _hxx_reg;
-    if (_globalization != "legacy")
-    {
-        _value.back().S.diagonal().array() +=
-            _damping * _global_xdiag.col(_N).array();
-    }
 
     // ..and initialize constraints and bounds
     _constraint_to_go->set(_constraint.back());
@@ -65,10 +60,6 @@ bool IterativeLQR::backward_pass_attempt()
         }
         catch (HessianIndefinite &)
         {
-            if (_globalization != "legacy")
-            {
-                throw;
-            }
             if (!increase_regularization())
             {
                 throw ilqr::RegularizationLimit(
@@ -284,10 +275,6 @@ void IterativeLQR::backward_pass_iter(int i)
         tmp.Hxx.noalias() = Q + A.transpose() * tmp.S_A;
     }
     tmp.Hxx.diagonal().array() += _hxx_reg;
-    if (_globalization != "legacy")
-    {
-        tmp.Hxx.diagonal().array() += _damping * _global_xdiag.col(i).array();
-    }
 
     // remaining components of next node's value function
     if (tmp.sparse_B)
@@ -308,10 +295,6 @@ void IterativeLQR::backward_pass_iter(int i)
         tmp.Hux.noalias() = P + B.transpose() * tmp.S_A;
     }
     tmp.Huu.diagonal().array() += _huu_reg;
-    if (_globalization != "legacy")
-    {
-        tmp.Huu.diagonal().array() += _damping * _global_udiag.col(i).array();
-    }
     add_constraint_gn(i, tmp.Hxx, &tmp.Huu, &tmp.Hux, tmp.hx, &tmp.hu);
     TOC(form_value_fn_inner);
 

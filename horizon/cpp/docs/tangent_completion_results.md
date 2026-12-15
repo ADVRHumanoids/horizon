@@ -48,11 +48,9 @@ and residuals for serial/two-thread and Riccati/KKT configurations. Baseline and
 updated traces have the same layout and agree to near machine precision. Raw
 trace data and separate allocation snapshots are retained with the results.
 
-The pre-existing `filter_sqp` failure is isolated as
-`ManagedIlqr.QuaternionShootingWithAlternativeGlobalization`; it still reports
-`restoration_failed`, stationarity `0.00011107647118718811`, with KKT disabled.
-It is outside the legacy acceptance gates. The original legacy quaternion
-shooting coverage remains enabled in its own test.
+The `filter_sqp` failure noted at the time
+(`ManagedIlqr.QuaternionShootingWithAlternativeGlobalization`) went away with
+that globalization, which was removed in December 2026.
 
 ## Measurement method
 

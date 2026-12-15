@@ -118,14 +118,6 @@ void IterativeLQR::kkt_solve()
 
         ::fill_m_eye(_nx, _hxx_reg, i * _nx, i * _nx, _kkt_mat, _kkt_triplets);
 
-        if (_globalization != "legacy")
-        {
-            for (int j = 0; j < _nx; ++j)
-            {
-                _kkt_triplets.emplace_back(i * _nx + j, i * _nx + j,
-                                           _damping * _global_xdiag(j, i));
-            }
-        }
         _kkt_rhs.segment(i * _nx, _nx) = -_cost[i].q();
     }
 
@@ -142,15 +134,6 @@ void IterativeLQR::kkt_solve()
         ::fill_m_eye(_nu, _huu_reg, row_offset + i * _nu, row_offset + i * _nu,
                      _kkt_mat, _kkt_triplets);
 
-        if (_globalization != "legacy")
-        {
-            for (int j = 0; j < _nu; ++j)
-            {
-                _kkt_triplets.emplace_back(row_offset + i * _nu + j,
-                                           row_offset + i * _nu + j,
-                                           _damping * _global_udiag(j, i));
-            }
-        }
         _kkt_rhs.segment(row_offset + i * _nu, _nu) = -_cost[i].r();
     }
 

@@ -1264,7 +1264,7 @@ static void checkQuaternionShooting(const std::vector<std::string> &strategies)
         for (int kkt : {0, 1})
         {
             IterativeLQR solver(fm, "dyn", 5,
-                                {{"ilqr.globalization", strategy},
+                                {{"ilqr.regularization", strategy},
                                  {"ilqr.n_threads", 2},
                                  {"ilqr.use_kkt_solver", kkt},
                                  {"ilqr.merit_der_threshold", 1e-10}},
@@ -1280,9 +1280,7 @@ static void checkQuaternionShooting(const std::vector<std::string> &strategies)
             }
             solver.setStateInitialGuess(guess);
             ASSERT_TRUE(solver.solve(80))
-                << strategy << " kkt=" << kkt
-                << " reason=" << solver.getIterationResult().acceptance_reason
-                << " stationarity=" << solver.getIterationResult().stationarity;
+                << strategy << " kkt=" << kkt;
             Vector gap(3);
             space->difference(goal, solver.state(5), gap);
             EXPECT_LT(gap.norm(), 1e-7);
@@ -1313,9 +1311,9 @@ TEST(ManagedIlqr, QuaternionShootingWithInfeasibleNodes)
 {
     checkQuaternionShooting({"legacy"});
 }
-TEST(ManagedIlqr, QuaternionShootingWithAlternativeGlobalization)
+TEST(ManagedIlqr, QuaternionShootingWithAdaptiveRegularization)
 {
-    checkQuaternionShooting({"lm_merit", "filter_sqp"});
+    checkQuaternionShooting({"adaptive"});
 }
 
 TEST(ManagedIlqr, WorkerExceptionsReachCallerAndWorkersStop)

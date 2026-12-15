@@ -28,7 +28,7 @@ if(HORIZON_WITH_KOKKOS)
     endif()
 endif()
 
-foreach(test_name testCasadiUtils testQr testIlqr testIlqrGlobalization testIlqrMultipliers testIlqrBounds testIlqrFunctions testStateSpace testManagedIlqr)
+foreach(test_name testCasadiUtils testQr testIlqr testIlqrRegularization testIlqrMultipliers testIlqrBounds testIlqrFunctions testStateSpace testManagedIlqr)
     add_executable(${test_name} ${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ilqr GTest::gtest_main)
     add_test(NAME ${test_name} COMMAND ${test_name})

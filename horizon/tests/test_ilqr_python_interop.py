@@ -291,7 +291,7 @@ class HorizonPythonInterop(unittest.TestCase):
         # A path on the unit circle, constrained at every node: the global
         # merit weight (largest multiplier, times N on the terminal node)
         # rejects steps that curve off the circle more and more as N grows.
-        def solve(weights, n=20, globalization="legacy"):
+        def solve(weights, n=20):
             problem = Problem(n)
             x = problem.createStateVariable("x", 2)
             u = problem.createInputVariable("u", 2)
@@ -301,8 +301,7 @@ class HorizonPythonInterop(unittest.TestCase):
             problem.createFinalCost("goal", 10*cs.sumsqr(x - [np.cos(2.5), np.sin(2.5)]))
             problem.createIntermediateCost("effort", 1e-2*cs.sumsqr(u))
             solver = Solver.make_solver("ilqr", problem, {
-                "ilqr.max_iter": 300, "ilqr.hxx_reg": 0., "ilqr.merit_weights": weights,
-                "ilqr.globalization": globalization})
+                "ilqr.max_iter": 300, "ilqr.hxx_reg": 0., "ilqr.merit_weights": weights})
             iterations = []
             solver.set_iteration_callback(lambda fp: iterations.append(fp.iter) or True)
             self.assertTrue(solver.solve())
@@ -315,9 +314,8 @@ class HorizonPythonInterop(unittest.TestCase):
         np.testing.assert_allclose(solution, reference, atol=1e-4)
         self.assertLessEqual(node_iterations, 20)
         self.assertGreater(global_iterations, 3*node_iterations)
-        for weights, globalization in (("maximum", "legacy"), ("node", "lm_merit")):
-            with self.assertRaisesRegex(ValueError, "merit_weights"):
-                solve(weights, globalization=globalization)
+        with self.assertRaisesRegex(ValueError, "merit_weights"):
+            solve("maximum")
 
     @unittest.skipUnless(URDF.is_file() and hasattr(pyilqr, "PinocchioModel"),
                          "Requires a Pinocchio-enabled extension and the Kyon URDF")

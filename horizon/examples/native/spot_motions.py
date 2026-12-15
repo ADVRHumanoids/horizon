@@ -139,7 +139,7 @@ def main():
     problem.createIntermediateResidual("min_acceleration", 1e-3*acceleration)
 
     solver = Solver.make_solver("ilqr", problem, {
-        "ilqr.hxx_reg": 10.0 if options.globalization == "legacy" else 0.0,
+        "ilqr.hxx_reg": 10.0,
         "ilqr.max_iter": options.max_iterations,
         "ilqr.n_threads": options.threads,
         "ilqr.constraint_violation_threshold": 1e-6,

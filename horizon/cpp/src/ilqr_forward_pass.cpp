@@ -98,6 +98,21 @@ double IterativeLQR::compute_cost_slope()
     return der;
 }
 
+double IterativeLQR::compute_cost_curvature() const
+{
+    double curvature = 0.;
+    for (int i = 0; i < _N; i++)
+    {
+        const auto du = _du.col(i);
+        const auto dx = _dx.col(i);
+        curvature += dx.dot(_cost[i].Q() * dx) + du.dot(_cost[i].R() * du) +
+            2 * du.dot(_cost[i].P() * dx);
+    }
+    const auto dx = _dx.col(_N);
+    curvature += dx.dot(_cost[_N].Q() * dx);
+    return curvature;
+}
+
 double IterativeLQR::compute_merit_value(double mu_f, double mu_c, double cost,
                                          double defect_norm, double constr_viol)
 {
@@ -722,6 +737,13 @@ bool IterativeLQR::line_search(int iter)
     // and rejected outright, instead of being shortened.
     bool step_rejected = false;
 
+    // Adaptive regularization: the quadratic model predicts the merit
+    // reduction -(a m' + a^2/2 d'Hd) at step a (the linearized violation
+    // falls linearly), with H the unregularized cost Hessian. Computed
+    // before the trials: a second-order correction replaces the step.
+    const bool adaptive = _adaptive_regularization && _enable_line_search;
+    const double curvature = adaptive ? compute_cost_curvature() : 0.;
+
     // Collision step control: no item (e.g. a sphere pair) may close more
     // than tau * (max(d, 0) + allowance) in one step, so a step cannot pass
     // through geometry the quadratic model does not see. The first trial is
@@ -793,6 +815,16 @@ bool IterativeLQR::line_search(int iter)
             // evaluate Armijo's condition
             _fp_res->accepted = _fp_res->merit <=
                 merit + eta * alpha * merit_der + merit_roundoff;
+        }
+
+        if (adaptive)
+        {
+            _fp_res->actual_reduction = merit - _fp_res->merit;
+            _fp_res->predicted_reduction =
+                -(alpha * merit_der + .5 * alpha * alpha * curvature);
+            _fp_res->model_agreement = _fp_res->predicted_reduction > 0
+                ? _fp_res->actual_reduction / _fp_res->predicted_reduction
+                : std::numeric_limits<double>::quiet_NaN();
         }
 
         if (_enable_auglag && std::abs(alpha * merit_der) <= merit_roundoff &&
@@ -927,7 +959,39 @@ bool IterativeLQR::line_search(int iter)
         return false;
     }
 
-    if (_enable_line_search && _fp_res->alpha > 0.1)
+    if (adaptive)
+    {
+        // Levenberg-Marquardt style, on the accepted trial (possibly
+        // corrected). Backtracking alone does not raise the regularization:
+        // the line search already shortened the step. A good full step
+        // releases it by a whole growth factor, so it does not linger.
+        const double actual = merit - _fp_res->merit;
+        const double predicted =
+            -(_fp_res->alpha * merit_der +
+              .5 * _fp_res->alpha * _fp_res->alpha * curvature);
+        const double tolerance = 16 * std::numeric_limits<double>::epsilon() *
+            (1 + std::abs(merit));
+        if (predicted > tolerance)
+        {
+            const double ratio = actual / predicted;
+            _fp_res->model_agreement = ratio;
+            if (ratio > .75 && _fp_res->alpha == _step_length)
+            {
+                _hxx_reg /= _hxx_reg_growth_factor;
+                if (_hxx_reg < 1e-9)
+                {
+                    _hxx_reg = 0;
+                }
+                _hxx_reg = std::max(_hxx_reg, _hxx_reg_base);
+            }
+            else if (ratio < .25)
+            {
+                increase_regularization();
+            }
+        }
+        _fp_accepted = 0;
+    }
+    else if (_enable_line_search && _fp_res->alpha > 0.1)
     {
         reduce_regularization();
         _fp_accepted = 0;

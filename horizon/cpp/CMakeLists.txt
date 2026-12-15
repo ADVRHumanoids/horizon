@@ -87,7 +87,6 @@ target_include_directories(horizon PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOUR
 add_library(ilqr STATIC
     src/ilqr.cpp
     src/ilqr_kkt_solver.cpp
-    src/ilqr_globalization.cpp
     src/ilqr_forward_pass.cpp
     src/ilqr_backward_pass.cpp
     src/wrapped_function.cpp

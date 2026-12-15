@@ -105,23 +105,14 @@ PYBIND11_MODULE(pyilqr, m)
                       &IterativeLQR::ForwardPassResult::derivative_evaluations)
         .def_readonly("value_evaluations",
                       &IterativeLQR::ForwardPassResult::value_evaluations)
-        .def_readonly("damping", &IterativeLQR::ForwardPassResult::damping)
         .def_readonly("predicted_reduction",
                       &IterativeLQR::ForwardPassResult::predicted_reduction)
         .def_readonly("actual_reduction",
                       &IterativeLQR::ForwardPassResult::actual_reduction)
         .def_readonly("model_agreement",
                       &IterativeLQR::ForwardPassResult::model_agreement)
-        .def_readonly("stationarity",
-                      &IterativeLQR::ForwardPassResult::stationarity)
-        .def_readonly("trial_count",
-                      &IterativeLQR::ForwardPassResult::trial_count)
-        .def_readonly("direction_solves",
-                      &IterativeLQR::ForwardPassResult::direction_solves)
         .def_readonly("used_correction",
                       &IterativeLQR::ForwardPassResult::used_correction)
-        .def_readonly("used_restoration",
-                      &IterativeLQR::ForwardPassResult::used_restoration)
         .def_readonly("collision_alpha_max",
                       &IterativeLQR::ForwardPassResult::collision_alpha_max)
         .def_readonly("collision_node",
@@ -138,8 +129,6 @@ PYBIND11_MODULE(pyilqr, m)
                       &IterativeLQR::ForwardPassResult::auglag_omega)
         .def_readonly("auglag_inner",
                       &IterativeLQR::ForwardPassResult::auglag_inner)
-        .def_readonly("acceptance_reason",
-                      &IterativeLQR::ForwardPassResult::acceptance_reason)
         .def_readonly("bound_violation",
                       &IterativeLQR::ForwardPassResult::bound_violation)
         .def_readonly("constraint_violation",

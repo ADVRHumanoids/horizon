@@ -144,8 +144,7 @@ with six tool targets it needed 791 iterations in total at N=100 instead of
 1425 (one of which failed), and 772 instead of 852 at N=30; examples 01-10
 were unchanged or slightly faster. The unit circle path of
 `test_node_merit_weights_keep_full_steps_on_long_horizons` converges in about
-10 iterations at N=10..40, against 43..150 with global weights. It requires
-the legacy globalization. With global weights the second-order correction
+10 iterations at N=10..40, against 43..150 with global weights. With global weights the second-order correction
 slowed these long-horizon solves down (2025 iterations at N=100, two
 failures); with node weights it is neutral to slightly helpful (784).
 Together with `ilqr.hxx_reg = 10` and the second-order correction, the six
@@ -153,6 +152,26 @@ targets converged in 597, 660 and 711 iterations at N=30, 100 and 150,
 against 1068, 2025 and 2125 (six failures) with global weights, the
 correction and no regularization. A fixed `ilqr.huu_reg = 0.001/N` helped at
 N <= 100 but slowed some N >= 150 solves several times.
+
+## Adaptive regularization
+
+`ilqr.regularization` chooses how the line search updates `hxx_reg`.
+`legacy` (default) multiplies it by `hxx_reg_growth_factor` when the line
+search fails and divides it by the cube root of that factor after a step with
+`alpha > 0.1`. `adaptive` updates it Levenberg-Marquardt style from the ratio
+of the actual to the predicted merit reduction of the accepted trial, with
+the quadratic model's prediction `-(a m' + a^2/2 d'Hd)` (`H` the
+unregularized cost Hessian; the linearized violation falls linearly). A full
+step with ratio above 0.75 divides it by the growth factor (to zero below
+1e-9); a ratio below 0.25 increases it; backtracking alone does not. Each
+trial reports `predicted_reduction`, `actual_reduction` and
+`model_agreement`.
+
+This replaced the `lm_merit` and `filter_sqp` globalizations, removed in
+December 2026: they assembled the whole problem as a sparse saddle system
+and spent about 9 ms per iteration on top of the Riccati pass on the Kyon
+reaching problems (legacy: 7 ms per whole iteration), solved fewer cases and
+took more iterations. `ilqr.globalization` accepts only `legacy`.
 
 ## Initial-state QP and node-0 inequalities
 
@@ -282,7 +301,7 @@ The step and the multipliers are written like the KKT solve's, so the line
 search, the merit function and the stopping criteria are unchanged. The
 inequality and bound violations enter the merit as an L1 term, weighted
 by the largest hard-row multiplier. In this mode the bound penalty (`rho`)
-is zero. The option needs the legacy globalization, no augmented
+is zero. The option needs no augmented
 Lagrangian, no RTI and no `ilqr.initial_state_qp`.
 
 `setInequalitySoftness(name, l1, l2)` makes an inequality's rows soft:

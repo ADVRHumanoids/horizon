@@ -386,13 +386,10 @@ class IterativeLQR
     {
         Eigen::MatrixXd xtrj;
         Eigen::MatrixXd utrj;
-        double damping = 0;
         double predicted_reduction = 0, actual_reduction = 0,
                model_agreement = 0;
-        double stationarity = std::numeric_limits<double>::infinity();
-        int trial_count = 0, direction_solves = 0;
         int derivative_evaluations = 0, value_evaluations = 0;
-        bool used_correction = false, used_restoration = false;
+        bool used_correction = false;
         // Collision step control: the step limit of this iteration (inf
         // when off or not binding), where it binds (node, cost, item), and
         // the trials rejected because a distance fell below its bound.
@@ -405,7 +402,6 @@ class IterativeLQR
         // inner problem counts as converged (the outer update's gate).
         double auglag_eta = 0, auglag_omega = 0;
         bool auglag_inner = false;
-        std::string acceptance_reason;
         double hxx_reg;
         double rho;
         double alpha;
@@ -669,17 +665,9 @@ class IterativeLQR
                                  double mu_c,
                                  const std::vector<Eigen::VectorXd> &h_lin,
                                  const std::vector<Eigen::VectorXd> &d_lin);
-    struct GlobalizationModel;
-    void prepareGlobalization();
-    bool globalizationStep();
-    bool restoreFeasibility();
-    Eigen::VectorXd globalizationResidual(const Eigen::MatrixXd &,
-                                          const Eigen::MatrixXd &);
-    Eigen::VectorXd feasibilityStep(const GlobalizationModel &,
-                                    const Eigen::VectorXd &, bool correction);
-    void evaluateGlobalizationTrial(const Eigen::VectorXd &step);
-    void restoreGlobalizationBaseline();
-    void increaseGlobalizationDamping();
+    // Curvature d'Hd of the unregularized cost model along the current
+    // step (_dx, _du), with the node weights of compute_cost_slope.
+    double compute_cost_curvature() const;
 
     void reset_iterate_filter();
 
@@ -710,18 +698,13 @@ class IterativeLQR
     const int _nu;
     const int _N;
 
-    std::string _globalization = "legacy";
     std::string _compatibility_diagnostics = "once";
     std::map<std::pair<const void *, ilqr::CompatibilityKind>, bool>
         _reported_compatibility;
     void reportCompatibility();
-    double _damping = 1e-3, _stationarity_threshold = 1e-6;
-    double _filter_violation_limit = 0;
-    double _global_mu = 0;
-    double _global_inner_stationarity = 0;
-    std::vector<std::pair<double, double>> _global_filter;
-    std::unique_ptr<GlobalizationModel> _global_model;
-    Eigen::MatrixXd _global_xdiag, _global_udiag;
+    // ilqr.regularization = adaptive: with line search, update hxx_reg
+    // from the ratio of actual to quadratic-model merit reduction.
+    bool _adaptive_regularization = false;
     double _step_length;
     double _bound_multiplier_max = 0;
     double _rho_base;

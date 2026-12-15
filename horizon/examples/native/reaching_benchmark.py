@@ -86,8 +86,7 @@ SOLVERS = {
     "ilqr_step": ("ilqr", "soft", {"ilqr.collision_step_tau": .9, "ilqr.collision_step_allowance": .005}),
     "ilqr_exact": ("ilqr", "soft", {"ilqr.exact_residual_hessian": ["target"],
                                     "ilqr.second_order_correction": True}),
-    "ilqr_lm": ("ilqr", "soft", {"ilqr.globalization": "lm_merit", "ilqr.merit_weights": "global"}),
-    "ilqr_filter": ("ilqr", "soft", {"ilqr.globalization": "filter_sqp", "ilqr.merit_weights": "global"}),
+    "ilqr_adaptive": ("ilqr", "soft", {"ilqr.regularization": "adaptive"}),
     # The hard formulation with iLQR: every step a structured QP (HPIPM) with
     # the collision and stability inequalities of every node and the joint
     # and speed bounds as hard rows.

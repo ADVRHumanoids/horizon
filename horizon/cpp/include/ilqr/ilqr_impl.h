@@ -24,18 +24,6 @@ struct RegularizationLimit : std::runtime_error
 };
 } // namespace horizon::ilqr
 
-struct IterativeLQR::GlobalizationModel
-{
-    Eigen::SparseMatrix<double> H, J;
-    Eigen::VectorXd g, residual, scale;
-    // Rows after hard_begin are fixed state/control equality bounds.
-    int hard_begin = 0, dynamics_rows = 0;
-    double cost = 0, violation = 0, stationarity = 0;
-    // Largest least-squares KKT multiplier of the residual rows, when the
-    // stationarity projection was computed (near feasibility); else inf.
-    double multiplier = std::numeric_limits<double>::infinity();
-};
-
 struct IterativeLQR::FunctionWorkspace
 {
     ilqr::FunctionSpec spec;
@@ -83,11 +71,6 @@ struct IterativeLQR::Dynamics
 
     // defect (or gap)
     Eigen::VectorXd d;
-
-    // Keep Dfrom, the derivative of the gap with respect to the stored next
-    // state, valid on every linearization. Non-legacy globalizations map the
-    // step-solver defect rows back to the gap with it.
-    bool defect_jacobian = false;
 
     Dynamics(int nx, int nu);
 

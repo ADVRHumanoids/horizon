@@ -65,11 +65,11 @@ def run(options):
     # Configure iLQR and its numerical tolerances.
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
         "ilqr.enable_gn": True, "ilqr.merit_der_threshold": 1e-7, "ilqr.huu_reg": 0.0,
-        "ilqr.globalization": options.globalization,
+        "ilqr.regularization": options.regularization,
         # Weigh each node's foot constraints by its own multiplier in the
         # line-search merit: the horizon-wide maximum rejects good steps,
         # increasingly with the number of nodes.
-        "ilqr.merit_weights": "node" if options.globalization == "legacy" else "global",
+        "ilqr.merit_weights": "node",
         "ilqr.hxx_reg_growth_factor": 10.0,
         "ilqr.constr_decomp_type": "qr", "ilqr.constraint_violation_threshold": 1e-7,
         "ilqr.defect_norm_threshold": 1e-7,

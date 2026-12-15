@@ -55,7 +55,7 @@ def parse_options(nodes=30, iterations=50, dt=0.1, *, arm=False, default_urdf=No
     parser.add_argument("--urdf", type=Path, default=default_model, help="robot model override")
     parser.add_argument("--policy", type=Path, default=root / "tests/data/kyon_full_disabled_collisions.json", help="disabled self-collision pairs override")
     parser.add_argument("--sdf", type=Path, default=root / "examples/data/obstacle.vdb", help="OpenVDB field override")
-    parser.add_argument("--globalization", choices=("legacy", "lm_merit", "filter_sqp"), default="legacy", help="iLQR globalization strategy (lesson 11)")
+    parser.add_argument("--regularization", choices=("legacy", "adaptive"), default="legacy", help="iLQR Hessian regularization update (lesson 11)")
     parser.add_argument("--quiet", action="store_true", help="suppress iteration reports")
     parser.add_argument("--visualize", action="store_true", help="show the solved trajectory")
     parser.add_argument("--mesh", type=Path, help="mesh to display for a custom environment SDF")
