@@ -30,7 +30,6 @@ of the attempts. "Solve" also works online. "Reset" returns to the start pose.
 """
 import argparse
 import gc
-import tempfile
 import threading
 import time
 
@@ -50,9 +49,8 @@ def regularization(log_value):
 
 class App:
     def __init__(self, server, args):
-        import yourdfpy
-        from viser.extras import ViserUrdf
-        from horizon.examples.native.visualization import _viewer_urdf
+        from horizon import viz
+        from horizon.robot import NativeRobot
         from horizon.solvers import pyilqr
 
         self.server, self.args = server, args
@@ -62,12 +60,9 @@ class App:
         self.scene_handles = []
         self.rng = np.random.default_rng(args.seed)
 
-        server.scene.set_up_direction("+z")
-        self._directory = tempfile.TemporaryDirectory(prefix="horizon-interactive-ik-")
-        prepared, self.base_frame = _viewer_urdf(URDF, self._directory.name)
-        self.root = server.scene.add_frame("/robot", show_axes=False)
-        self.viewer = ViserUrdf(server, yourdfpy.URDF.load(prepared, load_meshes=True, build_scene_graph=True),
-                                root_node_name="/robot")
+        # The case's scene adds its own ground (at the feet).
+        self.robot_scene = viz.RobotScene(NativeRobot(URDF), urdf=URDF, server=server, ground=None,
+                                          camera=((2.4, -2.0, 1.8), (.4, 0, .6)), quiet=True)
 
         gui = server.gui
         backends = ["none"] + list(pyilqr.availableQpSolvers())
@@ -130,12 +125,6 @@ class App:
         self.paths = []          # tool paths of the last solve's attempts
         self.frames, self.frame = [], 0.   # replay: (q, attempt, iteration) per frame
         self.last_solve = None
-
-        @server.on_client_connect
-        def camera(client):
-            client.camera.position = (2.4, -2.0, 1.8)
-            client.camera.look_at = (.4, 0, .6)
-            client.camera.up_direction = (0, 0, 1)
 
     def request(self, kind, value=True):
         with self.lock:
@@ -358,12 +347,7 @@ class App:
         robot = self.ik.robot
         q = self.q if q is None else q
         self._shown = q
-        if self.base_frame is not None:
-            pose = np.asarray(robot.framePose(self.base_frame, q)).reshape(7)
-            self.root.position = pose[:3]
-            self.root.wxyz = pose[[6, 3, 4, 5]]
-        joints = [robot.raw.joint_iq(name) for name in self.viewer.get_actuated_joint_names()]
-        self.viewer.update_cfg(q[joints])
+        self.robot_scene.show(q)
         self.commanded_marker.position = tuple(self.commanded)
         show = self.show_spheres.value
         if show:

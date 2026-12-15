@@ -168,7 +168,7 @@ sol = Solver.make_solver(solver_type, prb, opts={
     # 'ilqr.svd_threshold': 1e-6,
     'ilqr.kkt_decomp_type': 'ldlt',
     'ilqr.codegen_enabled': True,
-    'ilqr.codegen_working_dir': './codegen',
+    'ilqr.codegen_workdir': './codegen',
     'gnsqp.constraint_violation_tolerance': N*1e-6,
     'gnsqp.merit_derivative_tolerance': N*1e-3
 })

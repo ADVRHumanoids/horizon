@@ -1,3 +1,4 @@
+#include "ilqr/options.h"
 #include <array>
 #include "horizon/codegen_function.h"
 #include "ilqr/casadi_function.h"
@@ -23,6 +24,11 @@ template <class V> std::type_info const &var_type(V const &v)
 template <typename T>
 T value_or(const IterativeLQR::OptionDict &opt, std::string key, T dfl)
 {
+    if (!horizon::ilqr::isKnownOption(key))
+    {
+        throw std::logic_error("iLQR option '" + key +
+                               "' is read but missing from optionTable()");
+    }
     auto it = opt.find(key);
 
     if (it == opt.end())
@@ -112,9 +118,18 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     _soft_l1.resize(_N + 1);
     _soft_l2.resize(_N + 1);
     _fp_res->defect_values.setZero(_nx, _N);
+    for (const auto &entry : opt)
+    {
+        ilqr::checkOption(entry.first);
+    }
     // set options _hxx_reg_base
     _verbose = value_or(opt, "ilqr.verbose", 0);
     _log = value_or(opt, "ilqr.log", 0);
+    _print_level = value_or(opt, "ilqr.print_level", 1);
+    if (_print_level >= 2)
+    {
+        _verbose = 1;
+    }
     _compatibility_diagnostics =
         value_or(opt, "ilqr.compatibility_diagnostics", std::string("once"));
     if (_compatibility_diagnostics != "off" &&
@@ -1488,6 +1503,27 @@ const IterativeLQR::ForwardPassResult &IterativeLQR::getIterationResult() const
 
 bool IterativeLQR::solve(int max_iter)
 {
+    _solve_status = "running";
+    if (_print_level >= 1 && !_warned_unenforced_bounds && !_enable_auglag &&
+        _rho == 0 && !hpipm_step() && !_qp_solver)
+    {
+        // Inequality bounds act only through the bound penalty (or the
+        // augmented Lagrangian, or HPIPM rows): with none, they are ignored.
+        auto inequality = [](const Eigen::MatrixXd &lb,
+                             const Eigen::MatrixXd &ub)
+        {
+            return ((lb.array() != ub.array()) &&
+                    (lb.array().isFinite() || ub.array().isFinite()))
+                .any();
+        };
+        if (inequality(_x_lb, _x_ub) || inequality(_u_lb, _u_ub))
+        {
+            std::cout << "[ilqr] warning: state/input inequality bounds are "
+                         "set but not enforced (ilqr.rho_base = 0, no "
+                         "ilqr.enable_auglag, no ilqr.step_solver = hpipm)\n";
+            _warned_unenforced_bounds = true;
+        }
+    }
     for (const auto &name : _exact_residual_names)
     {
         const auto it = _cost_map.find(name);
@@ -1577,6 +1613,7 @@ bool IterativeLQR::solve(int max_iter)
                               << _ocp_qp_info.last_status
                               << "), keeping the trajectory\n";
                 }
+                _solve_status = "qp_failed";
                 return false;
             }
         }
@@ -1596,6 +1633,7 @@ bool IterativeLQR::solve(int max_iter)
                     std::cout << "[ilqr] no positive definite Hessian, "
                                  "keeping the trajectory\n";
                 }
+                _solve_status = "indefinite_hessian";
                 return false;
             }
         }
@@ -1613,7 +1651,11 @@ bool IterativeLQR::solve(int max_iter)
         {
             // Rejected steps drove the regularization to its limit: the
             // trajectory is still the last accepted one.
-            std::cout << "[ilqr] regularization limit reached, stopping\n";
+            if (_print_level >= 1)
+            {
+                std::cout << "[ilqr] regularization limit reached, stopping\n";
+            }
+            _solve_status = "regularization_limit";
             return false;
         }
 
@@ -1632,16 +1674,18 @@ bool IterativeLQR::solve(int max_iter)
             {
                 auglag_update_multipliers();
             }
+            _solve_status = "converged";
             return true;
         }
     }
 
-    if (!_rti)
+    if (!_rti && _print_level >= 1)
     {
         // Real-time iterations hit the limit by design on every call.
         std::cout << "max iteration reached \n";
     }
 
+    _solve_status = "iteration_limit";
     return false;
 }
 
@@ -1880,7 +1924,9 @@ IterativeLQR::str_to_decomp_type(const std::string &dt_str)
     else
     {
         throw std::invalid_argument(
-            "invalid value for option ilqr.decomp_type: select ldlt, qr, lu'");
+            "invalid decomposition '" + dt_str +
+            "' for ilqr.constr_decomp_type or ilqr.kkt_decomp_type: select "
+            "ldlt, qr, lu, cod or svd");
     }
 }
 

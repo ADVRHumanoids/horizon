@@ -96,6 +96,47 @@ minimum. The example requires solver convergence within the iteration limit,
 as well as successful tracking, fixed feet, and positive knot clearance.
 
 
+## Solutions, summaries and viewers in your own scripts
+
+`solver.solve()` returns a `Solution`: it is truthy when the solver converged
+(so `if solver.solve():` keeps working) and carries `status` (`converged`,
+`iteration_limit`, `regularization_limit`, `indefinite_hessian`,
+`qp_failed`), `iterations`, `time`, `cost`, the violations, `dt`, the
+iteration `history` and each variable's trajectory (`solution["q"]`).
+`print(solution)` gives a one-line report.
+
+`print(solver.summary())` lists every variable with its bounds, the dynamics,
+each term with its node set and cost convention, and the iLQR options that
+act as modelling decisions (Hessian approximation, how bounds are enforced,
+step solver, merit weights). It shows, for example, when inequality bounds
+are set but nothing enforces them; the solver also warns once in that case.
+
+iLQR option names are checked: a misspelled `ilqr.*` key raises a
+`ValueError` naming the closest option. `horizon.solvers.ilqr.option_help("reg")`
+prints the matching options with their types, defaults and meaning.
+`"ilqr.print_level": 0` silences the solver (1, the default, prints one line
+per iteration and status messages; 2 adds diagnostics).
+
+`horizon.viz` shows robots in Viser with a few lines:
+
+```python
+from horizon import viz
+
+solution = solver.solve()
+viz.replay(robot, solution, markers={"target": target}, paths=["tool"])
+
+view = viz.live(robot, q0)                 # in a control loop
+view.update(q, markers={"target": p}, paths={"prediction": points}, text="...")
+
+scene = viz.watch(solver, robot, paths=["tool"])   # draw every iterate
+solver.solve()
+```
+
+`viz.RobotScene` is the building block the three use (robot, ground,
+markers, paths, meshes, collision spheres, a gizmo, a status line); pass
+`server=` to add the robot to an existing Viser server. GPU lessons scope the
+Kokkos runtime with `with pyilqr.KokkosRuntime(): ...`.
+
 To view a Python solution, add `--visualize`. Lessons 1–2 show a matplotlib
 trajectory plot; robot lessons start a Viser server at `http://127.0.0.1:8080`.
 Install `viser`, `yourdfpy`, and `trimesh` for robot playback (the numerical

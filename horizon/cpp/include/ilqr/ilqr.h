@@ -94,6 +94,14 @@ class IterativeLQR
      */
     struct ForwardPassResult;
     const ForwardPassResult &getIterationResult() const;
+
+    /** Why the last solve() returned: converged, iteration_limit,
+     * regularization_limit, indefinite_hessian or qp_failed (running during
+     * a solve, not_solved before the first). */
+    const std::string &solveStatus() const
+    {
+        return _solve_status;
+    }
     /** Cumulative actual fallback counts, deduplicated by immutable identity.
      * Read after node evaluation has completed. */
     std::vector<ilqr::CompatibilityCounter> compatibilitySummary() const;
@@ -690,6 +698,10 @@ class IterativeLQR
 
     bool _verbose;
     bool _log;
+    // 0: silent, 1: status messages (default), 2: also diagnostics
+    int _print_level = 1;
+    std::string _solve_status = "not_solved";
+    bool _warned_unenforced_bounds = false;
     bool _rti;
 
     const std::shared_ptr<const ilqr::StateSpace> _space;

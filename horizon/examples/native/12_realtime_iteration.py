@@ -156,16 +156,13 @@ def run(options):
 
 def main():
     options = parse_options(nodes=20, iterations=150, dt=.05, configure=mpc.add_options)
-    runtime = pyilqr.KokkosRuntime()
-    try:
-        return run(options)
-    except RuntimeError as error:
-        # Report solver failures after run() has released the solver, before
-        # Kokkos is finalized.
-        print(f"Solver failed: {error}")
-        return 1
-    finally:
-        del runtime
+    with pyilqr.KokkosRuntime():
+        try:
+            return run(options)
+        except RuntimeError as error:
+            # run() has released the solver; Kokkos is finalized on exit.
+            print(f"Solver failed: {error}")
+            return 1
 
 
 if __name__ == "__main__":

@@ -124,3 +124,24 @@ TEST(RegularizationOptions, RejectsRemovedGlobalizationsAndUnknownModes)
         IterativeLQR(dyn, 2, {{"ilqr.regularization", std::string("lm")}}),
         std::invalid_argument);
 }
+
+TEST(Options, UnknownKeysAreRejectedWithASuggestion)
+{
+    auto x = cs::SX::sym("x"), u = cs::SX::sym("u");
+    cs::Function dyn("dyn", {x, u}, {x + u}, {"x", "u"}, {"f"});
+    try
+    {
+        IterativeLQR(dyn, 2, {{"ilqr.merit_der_treshold", 1e-9}});
+        FAIL() << "a misspelled option was accepted";
+    }
+    catch (const std::invalid_argument &error)
+    {
+        EXPECT_NE(std::string(error.what()).find("ilqr.merit_der_threshold"),
+                  std::string::npos)
+            << error.what();
+    }
+    EXPECT_THROW(IterativeLQR(dyn, 2, {{"ilq.huu_reg", 1.}}),
+                 std::invalid_argument);
+    // HPIPM arguments pass through by name.
+    EXPECT_NO_THROW(IterativeLQR(dyn, 2, {{"ilqr.hpipm.arg.mu0", 10.}}));
+}

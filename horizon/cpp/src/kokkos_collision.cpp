@@ -40,6 +40,10 @@ KokkosRuntime::KokkosRuntime(int threads)
 {
 }
 KokkosRuntime::~KokkosRuntime() = default;
+void KokkosRuntime::release()
+{
+    impl.reset();
+}
 
 namespace
 {

@@ -949,7 +949,7 @@ bool IterativeLQR::line_search(int iter)
         _fp_res->alpha = 0;
         _fp_res->merit = merit;
         report_result(*_fp_res);
-        if (!_rti)
+        if (!_rti && _print_level >= 1)
         {
             std::cout << "[ilqr] line search failed, increasing "
                          "regularization..\n";
@@ -1054,7 +1054,7 @@ bool IterativeLQR::should_stop()
     if (std::fabs(_fp_res->merit_der) <
         merit_der_threshold * (1 + std::abs(_fp_res->merit)))
     {
-        if (!_rti)
+        if (!_rti && _print_level >= 1)
         {
             std::cout << "exiting due to small merit derivative \n";
         }
@@ -1064,7 +1064,10 @@ bool IterativeLQR::should_stop()
     // exit if step size (normalized) is too short
     if (_fp_res->step_length < step_length_threshold * (1 + _utrj.norm()))
     {
-        std::cout << "exiting due to small control increment \n";
+        if (!_rti && _print_level >= 1)
+        {
+            std::cout << "exiting due to small control increment \n";
+        }
         return true;
     }
 

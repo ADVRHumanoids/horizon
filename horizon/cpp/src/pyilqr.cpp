@@ -3,6 +3,7 @@
 #endif
 #include "pyilqr_helpers.h"
 #include "ilqr/ocp_qp_solver.h"
+#include "ilqr/options.h"
 
 void bindIlqrFunctions(py::module_ &m);
 void bindIlqrCollision(py::module_ &m);
@@ -84,6 +85,25 @@ void bindOcpQp(py::module_ &m)
 
 PYBIND11_MODULE(pyilqr, m)
 {
+    m.def(
+        "optionTable",
+        []
+        {
+            py::list rows;
+            for (const auto &o : horizon::ilqr::optionTable())
+            {
+                py::dict row;
+                row["name"] = o.name;
+                row["type"] = o.type;
+                row["default"] = o.default_value;
+                row["doc"] = o.doc;
+                rows.append(row);
+            }
+            return rows;
+        },
+        "every iLQR option: name, type, default and meaning");
+    m.def("checkOption", &horizon::ilqr::checkOption, py::arg("key"),
+          "raise ValueError for an unknown iLQR option, naming the closest");
     m.def("availableQpSolvers", &horizon::ilqr::availableQpSolvers,
           "QP backends for ilqr.initial_state_qp compiled into this module");
     bindOcpQp(m);
@@ -294,6 +314,8 @@ PYBIND11_MODULE(pyilqr, m)
                  return result;
              })
         .def("getIterationHistory", &IterativeLQR::getIterationHistory)
+        .def("solveStatus", &IterativeLQR::solveStatus,
+             "why the last solve() returned")
         .def("setIterationCallback", &IterativeLQR::setIterationCallback)
         .def("getStateTrajectory", &IterativeLQR::getStateTrajectory)
         .def("getInputTrajectory", &IterativeLQR::getInputTrajectory)

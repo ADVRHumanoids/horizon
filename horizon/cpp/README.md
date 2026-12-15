@@ -153,6 +153,19 @@ against 1068, 2025 and 2125 (six failures) with global weights, the
 correction and no regularization. A fixed `ilqr.huu_reg = 0.001/N` helped at
 N <= 100 but slowed some N >= 150 solves several times.
 
+## Options
+
+Every option key is listed, with its type, default and meaning, in
+`src/ilqr_options.cpp` (`horizon::ilqr::optionTable()`, `pyilqr.optionTable()`
+in Python). The constructor rejects an unknown key with
+`std::invalid_argument`, naming the closest documented one, and the option
+reader refuses keys missing from the table, so the table stays complete.
+`ilqr.hpipm.arg.*` keys pass through to HPIPM. `ilqr.print_level` (0 silent,
+1 default, 2 diagnostics) controls output; `solveStatus()` says why the last
+`solve()` returned. With inequality bounds set but no bound penalty
+(`rho_base = 0`), augmented Lagrangian or HPIPM step, the bounds are not
+enforced: the solver warns once.
+
 ## Adaptive regularization
 
 `ilqr.regularization` chooses how the line search updates `hxx_reg`.

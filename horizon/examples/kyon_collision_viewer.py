@@ -15,28 +15,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-
-def resolve_mesh(filename, urdf):
-    if filename.startswith("package://"):
-        package, relative = filename[len("package://"):].split("/", 1)
-        for directory in urdf.parents:
-            candidate = directory / relative if directory.name == package else directory / package / relative
-            if candidate.is_file():
-                return candidate.resolve()
-        try:
-            from ament_index_python.packages import get_package_share_directory
-            candidate = Path(get_package_share_directory(package)) / relative
-            if candidate.is_file():
-                return candidate.resolve()
-        except (ImportError, LookupError):
-            pass
-        raise ValueError(f"Cannot resolve mesh {filename}; make the URDF package available")
-    path = Path(filename.removeprefix("file://"))
-    if not path.is_absolute():
-        path = urdf.parent / path
-    if not path.is_file():
-        raise ValueError(f"Mesh does not exist: {path}")
-    return path.resolve()
+from horizon.viz import resolve_mesh
 
 
 def visual_urdf(urdf, uri=False):

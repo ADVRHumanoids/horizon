@@ -107,11 +107,8 @@ def main():
     # 3 s: from the standing pose the tool reaches the target within the
     # 1 rad/s joint speed limit (2.5 s is infeasible).
     options = parse_options(nodes=30, iterations=150, dt=None, horizon=3.)
-    runtime = pyilqr.KokkosRuntime()
-    try:
+    with pyilqr.KokkosRuntime():
         return run(options)
-    finally:
-        del runtime
 
 
 if __name__ == "__main__":

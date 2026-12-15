@@ -299,16 +299,13 @@ def main():
         parser.set_defaults(iterations_per_tick=1, posture_weight=1.)
     # Four workers parallelize the per-node dynamics derivatives.
     options = parse_options(nodes=25, iterations=150, dt=.02, configure=configure, threads=4)
-    runtime = pyilqr.KokkosRuntime()
-    try:
-        return run(options)
-    except RuntimeError as error:
-        # Report solver failures after run() has released the solver, before
-        # Kokkos is finalized.
-        print(f"Solver failed: {error}")
-        return 1
-    finally:
-        del runtime
+    with pyilqr.KokkosRuntime():
+        try:
+            return run(options)
+        except RuntimeError as error:
+            # run() has released the solver; Kokkos is finalized on exit.
+            print(f"Solver failed: {error}")
+            return 1
 
 
 if __name__ == "__main__":

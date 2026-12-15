@@ -211,8 +211,9 @@ void IterativeLQR::kkt_solve()
 
     if (kkt_solver.info() != Eigen::ComputationInfo::Success)
     {
-        std::cerr << "kkt solve failed! \n";
-        throw std::runtime_error("aaa");
+        throw std::runtime_error(
+            "iLQR KKT step: the sparse KKT factorization failed (singular "
+            "constraint rows?)");
     }
 
     Eigen::VectorXd sol = kkt_solver.solve(_kkt_rhs);

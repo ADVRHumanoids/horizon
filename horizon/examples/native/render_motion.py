@@ -49,12 +49,12 @@ class SceneRenderer:
         import open3d as o3d
         import yourdfpy
         from open3d.visualization import rendering
-        from horizon.examples.native.visualization import _viewer_urdf
+        from horizon.viz import prepare_urdf
         from horizon.robot import NativeRobot
 
         self.robot = robot or NativeRobot(URDF)
         self._directory = tempfile.TemporaryDirectory(prefix="horizon-render-")
-        prepared, self.base_frame = _viewer_urdf(URDF, self._directory.name)
+        prepared, self.base_frame = prepare_urdf(URDF, self._directory.name)
         self.urdf = yourdfpy.URDF.load(prepared, load_meshes=True, build_scene_graph=True)
         self.joints = [(name, self.robot.raw.joint_iq(name)) for name in self.urdf.actuated_joint_names]
         self.renderer = rendering.OffscreenRenderer(width, height)

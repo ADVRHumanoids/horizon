@@ -1,4 +1,6 @@
 """Native robot computations for Horizon Problem expressions."""
+from pathlib import Path
+
 import casadi as cs
 import numpy as np
 
@@ -25,6 +27,7 @@ class NativeRobot:
     native expression owners while building graphs; Problem then retains them.
     """
     def __init__(self, urdf, actuation_matrix=None):
+        self.urdf = Path(urdf)
         self.raw = pyilqr.PinocchioModel(str(urdf))
         if actuation_matrix is None:
             first = self.raw.joint_names[0] if self.raw.joint_names else None

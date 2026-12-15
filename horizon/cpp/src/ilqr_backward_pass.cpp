@@ -89,7 +89,7 @@ bool IterativeLQR::backward_pass_attempt()
             _constraint_to_go->C() * _bp_res[0].dx + _constraint_to_go->h();
 
         // infeasible warning
-        if (residual.lpNorm<1>() > 1e-8)
+        if (residual.lpNorm<1>() > 1e-8 && _print_level >= 1)
         {
 
             std::cout

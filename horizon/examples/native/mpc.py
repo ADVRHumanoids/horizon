@@ -98,92 +98,36 @@ class LiveViewer:
 
     def __init__(self, robot, urdf, options, q0, target, contacts=("contact_1", "contact_2",
                                                                   "contact_3", "contact_4")):
-        import tempfile
-        import viser
-        import yourdfpy
-        from viser.extras import ViserUrdf
-        from horizon.examples.native.visualization import _viewer_urdf, _free_port
-
+        from horizon import viz
         self._robot, self._contacts = robot, list(contacts)
-        self._directory = tempfile.TemporaryDirectory(prefix="horizon-mpc-")
-        prepared, self._base_frame = _viewer_urdf(urdf, self._directory.name)
-        host = options.viewer_host
-        port = options.viewer_port or _free_port(host)
-        self.server = viser.ViserServer(host=host, port=port)
-        self.server.scene.set_up_direction("+z")
-        feet = robot.framePositions(self._contacts, q0)
-        self.server.scene.add_grid("/ground", width=4, height=4, cell_size=.2, section_size=1,
-                                   position=(0, 0, float(np.min(feet[2])) - .01))
-        self._root = self.server.scene.add_frame("/robot", show_axes=False)
-        self._urdf = ViserUrdf(self.server, yourdfpy.URDF.load(prepared, load_meshes=True,
-                                                               build_scene_graph=True),
-                               root_node_name="/robot")
-        self._joints = [robot.joint_iq(name) for name in self._urdf.get_actuated_joint_names()]
-        self._target = self.server.scene.add_icosphere("/target", radius=.03, color=(240, 100, 35),
-                                                       position=tuple(target))
-        self.gizmo = (self.server.scene.add_transform_controls(
-            "/gizmo", scale=.25, disable_rotations=True, position=tuple(target))
-            if options.interactive else None)
-        self._handles = {}
-        self.status = self.server.gui.add_markdown("")
-        self.server.gui.add_markdown(
-            "Orange: target · Blue: predicted tool path · Green: contact forces"
-            + (" · drag the gizmo" if options.interactive else ""))
-
-        @self.server.on_client_connect
-        def camera(client):
-            client.camera.position = (2.8, 2.2, 2.0)
-            client.camera.look_at = (0.3, 0, 0.3)
-            client.camera.up_direction = (0, 0, 1)
-        print(f"Viser: http://{host}:{self.server.get_port()} (Ctrl-C to stop)", flush=True)
+        self.view = viz.live(robot, q0, urdf=urdf, host=options.viewer_host, port=options.viewer_port,
+                             camera=((2.8, 2.2, 2.0), (0.3, 0, 0.3)),
+                             legend="Orange: target · Blue: predicted tool path · Green: contact forces"
+                                    + (" · drag the gizmo" if options.interactive else ""))
+        self.server = self.view.server
+        self.view.marker("target", target)
+        self.gizmo = self.view.gizmo("gizmo", at=target) if options.interactive else None
 
     def gizmo_position(self):
         return np.asarray(self.gizmo.position, float)
 
-    def _segments(self, name, segments, color):
-        if name in self._handles:
-            self._handles[name].remove()
-        self._handles[name] = self.server.scene.add_line_segments(
-            name, segments, color, line_width=3)
-
     def update(self, q, target, prediction, status, forces=None, newtons_per_meter=600.):
-        if self._base_frame is not None:
-            pose = np.asarray(self._robot.framePose(self._base_frame, q)).reshape(7)
-            self._root.position = pose[:3]
-            self._root.wxyz = pose[[6, 3, 4, 5]]
-        self._urdf.update_cfg(q[self._joints])
-        self._target.position = tuple(target)
-        self._segments("/prediction", np.stack((prediction[:-1], prediction[1:]), axis=1),
-                       (40, 150, 220))
+        segments = {}
         if forces is not None:
             feet = np.asarray(self._robot.framePositions(self._contacts, q)).T
             tips = feet + np.reshape(forces, (-1, 3)) / newtons_per_meter
-            self._segments("/forces", np.stack((feet, tips), axis=1), (40, 180, 80))
-        self.status.content = status
+            segments["forces"] = (np.stack((feet, tips), axis=1), "force")
+        self.view.update(q, markers={"target": target}, paths={"prediction": prediction},
+                         segments=segments, text=status)
 
     def draw_due(self, started, t, max_skipped=4):
-        """Whether to draw this tick: drawing costs a few ms of Python, so a
-        control loop running behind the wall clock skips frames (but not more
-        than max_skipped in a row) rather than falling further behind."""
-        import time
-        behind = time.monotonic() - started > t
-        self._skipped = getattr(self, "_skipped", 0) + 1 if behind else 0
-        if self._skipped > max_skipped:
-            self._skipped = 0
-        return self._skipped == 0
+        return self.view.draw_due(started, t, max_skipped)
 
     def pace(self, started, t):
-        """Sleep until simulated time t catches up with the wall clock."""
-        import time
-        time.sleep(max(0., started + t - time.monotonic()))
+        self.view.pace(started, t)
 
     def close(self):
-        try:
-            self.server.stop()
-        except RuntimeError as error:
-            if str(error) != "Event loop is closed":
-                raise
-        self._directory.cleanup()
+        self.view.close()
 
 
 def report(log, timings, dt, settle):

@@ -15,7 +15,21 @@ using namespace horizon::collision;
 void bindIlqrCollision(py::module_ &m)
 {
 #if defined(HORIZON_WITH_KOKKOS) && defined(HORIZON_WITH_PINOCCHIO)
-    py::class_<KokkosRuntime>(m, "KokkosRuntime").def(py::init<>());
+    py::class_<KokkosRuntime>(m, "KokkosRuntime",
+                              "Owns the Kokkos runtime. Use as a context manager:\n"
+                              "with KokkosRuntime(): ... finalizes Kokkos on exit,\n"
+                              "after collecting unreachable solvers and costs.")
+        .def(py::init<>())
+        .def("release", &KokkosRuntime::release)
+        .def("__enter__", [](KokkosRuntime &self) -> KokkosRuntime & { return self; },
+             py::return_value_policy::reference)
+        .def("__exit__",
+             [](KokkosRuntime &self, py::args)
+             {
+                 py::module_::import("gc").attr("collect")();
+                 self.release();
+                 return false;
+             });
     py::class_<DeviceCollisionCost, std::shared_ptr<DeviceCollisionCost>>(
         m, "DeviceCollisionCost")
         .def_static("execution_space", &DeviceCollisionCost::executionSpace)

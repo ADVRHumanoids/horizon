@@ -11,6 +11,8 @@ class KokkosRuntime
     KokkosRuntime();
     explicit KokkosRuntime(int num_threads);
     ~KokkosRuntime();
+    // Finalize Kokkos now (idempotent); solvers and costs must be gone.
+    void release();
     KokkosRuntime(const KokkosRuntime &) = delete;
     KokkosRuntime &operator=(const KokkosRuntime &) = delete;
 

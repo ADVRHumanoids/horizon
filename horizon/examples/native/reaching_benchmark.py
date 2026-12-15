@@ -740,11 +740,7 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
     """Browse the trajectories saved by --save in Viser until interrupted:
     pick a case and a solver, play the motion with its scene, target, tool
     path and result metrics."""
-    import tempfile
-    import viser
-    import yourdfpy
-    from viser.extras import ViserUrdf
-    from horizon.examples.native.visualization import _viewer_urdf
+    from horizon import viz
     from horizon.robot import NativeRobot
 
     directory = Path(directory)
@@ -763,15 +759,9 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
     cases = [c for c in CASE_SET if any(key[0] == c for key in data)]
     solvers = sorted({key[1] for key in data}, key=lambda s: list(SOLVERS).index(s) if s in SOLVERS else 99)
 
-    server = viser.ViserServer(host=host, port=port)
-    server.scene.set_up_direction("+z")
-    server.scene.add_grid("/ground", width=4, height=4, cell_size=.2, section_size=1)
-    workspace = tempfile.TemporaryDirectory(prefix="reaching-gallery-")
-    prepared, base_frame = _viewer_urdf(URDF, workspace.name)
-    root = server.scene.add_frame("/robot", show_axes=False)
-    urdf = ViserUrdf(server, yourdfpy.URDF.load(prepared, load_meshes=True, build_scene_graph=True),
-                     root_node_name="/robot")
-    joints = [robot.joint_iq(name) for name in urdf.get_actuated_joint_names()]
+    scene = viz.RobotScene(robot, urdf=URDF, host=host, port=port, ground=0.,
+                           camera=((2.6, 2.0, 1.8), (0.4, 0, 0.6)), quiet=True)
+    server = scene.server
 
     case_menu = server.gui.add_dropdown("Case", options=cases, initial_value=cases[0])
     solver_menu = server.gui.add_dropdown("Solver", options=solvers, initial_value=solvers[0])
@@ -814,12 +804,6 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
     case_menu.on_update(lambda _: show())
     solver_menu.on_update(lambda _: show())
 
-    @server.on_client_connect
-    def _(client):
-        client.camera.position = (2.6, 2.0, 1.8)
-        client.camera.look_at = (0.4, 0, 0.6)
-        client.camera.up_direction = (0, 0, 1)
-
     show()
     print(f"Viser: http://{host}:{server.get_port()} (Ctrl-C to stop)", flush=True)
     last = time.monotonic()
@@ -833,18 +817,13 @@ def serve_gallery(directory, host="127.0.0.1", port=8080):
                 if play.value:
                     clock.value = (clock.value + speed.value*(now - last)) % (horizon + .5)
                 k = int(round(min(clock.value, horizon)/horizon*(trajectory.shape[1]-1)))
-                q = trajectory[:, k]
-                if base_frame is not None:
-                    pose = np.asarray(robot.framePose(base_frame, q)).reshape(7)
-                    root.position, root.wxyz = pose[:3], pose[[6, 3, 4, 5]]
-                urdf.update_cfg(q[joints])
+                scene.show(trajectory[:, k])
             last = now
             time.sleep(1/30)
     except KeyboardInterrupt:
         pass
     finally:
-        server.stop()
-        workspace.cleanup()
+        scene.close()
 
 
 # ------------------------------------------------------------------ suite ---

@@ -1,9 +1,13 @@
 try:
+    from horizon.solvers import pyilqr
     from horizon.solvers.pyilqr import IterativeLQR
 except ImportError as e:
     print(f'failed to import pyilqr extension: {e}')
     exit(1)
 
+import time
+
+from horizon.solvers.solution import Solution
 from horizon.variables import Parameter
 from horizon.solvers import Solver
 from horizon.problem import Problem
@@ -12,7 +16,14 @@ from typing import Dict, List
 from horizon.transcriptions import integrators
 import casadi as cs
 import numpy as np
-from matplotlib import pyplot as plt
+
+def option_help(pattern=""):
+    """Print the iLQR options whose name or description contains pattern."""
+    for row in pyilqr.optionTable():
+        if pattern in row["name"] or pattern in row["doc"]:
+            default = f" = {row['default']}" if row["default"] else ""
+            print(f"{row['name']} ({row['type']}{default})\n    {row['doc']}")
+
 
 class SolverILQR(Solver):
     
@@ -24,6 +35,9 @@ class SolverILQR(Solver):
         filtered_opts = None 
         if opts is not None:
             filtered_opts = {k: opts[k] for k in opts.keys() if k.startswith('ilqr.')}
+            # A misspelled option would silently keep its default.
+            for key in filtered_opts:
+                pyilqr.checkOption(key)
             # The native option dictionary carries residual names as one string.
             names = filtered_opts.get('ilqr.exact_residual_hessian')
             if isinstance(names, (list, tuple, set)):
@@ -37,6 +51,8 @@ class SolverILQR(Solver):
 
         # save max iter if any
         self.max_iter = self.opts.get('ilqr.max_iter', 100)
+        # 0: silent, 1: one line per iteration (default), 2: also diagnostics
+        self.print_level = self.opts.get('ilqr.print_level', 1)
         
         # num shooting interval
         self.N = prb.getNNodes() - 1  
@@ -129,11 +145,15 @@ class SolverILQR(Solver):
         return data
 
     
+    def summary(self):
+        """The problem and the iLQR options that act as modelling decisions."""
+        from horizon.summary import ilqr_summary
+        return ilqr_summary(self)
+
     def set_iteration_callback(self, cb=None):
         if cb is None:
             self.ilqr.setIterationCallback(self._iter_callback)
         else:
-            print('setting custom iteration callback')
             self.ilqr.setIterationCallback(cb)
 
 
@@ -175,7 +195,9 @@ class SolverILQR(Solver):
             self._last_structure = structure
 
         # solve
+        started = time.perf_counter()
         ret = self.ilqr.solve(self.max_iter)
+        elapsed = time.perf_counter() - started
 
 
         # get solution
@@ -196,7 +218,17 @@ class SolverILQR(Solver):
         self.solution_dict['x_opt'] = self.x_opt
         self.solution_dict['u_opt'] = self.u_opt
 
-        return ret
+        history = self.ilqr.getIterationHistory()
+        last = self.ilqr.getIterationResult()
+        variables = {name: value for name, value in self.solution_dict.items()
+                     if name not in ('x_opt', 'u_opt')}
+        return Solution(success=bool(ret), status=self.ilqr.solveStatus(),
+                        iterations=max((r.iter for r in history), default=-1) + 1,
+                        time=elapsed, cost=last.cost,
+                        constraint_violation=last.constraint_violation,
+                        defect_norm=last.defect_norm, bound_violation=last.bound_violation,
+                        variables=variables, history=history,
+                        dt=self.dt if isinstance(self.dt, (int, float)) else None)
     
     def getSolutionDict(self):
         return self.solution_dict
@@ -447,6 +479,8 @@ class SolverILQR(Solver):
 
     
     def _iter_callback(self, fpres):
+        if self.print_level < 1:
+            return
 
         if not fpres.accepted:
             return
@@ -458,6 +492,7 @@ class SolverILQR(Solver):
         # print(f'il male è {fpres.constraint_values[0]} + {np.linalg.norm(fpres.defect_values[:, 0])}')
 
         if self.plot_iter:
+            from matplotlib import pyplot as plt
 
             if self.dax is None:
                 _, (self.dax, self.hax) = plt.subplots(2)

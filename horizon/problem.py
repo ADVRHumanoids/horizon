@@ -819,6 +819,11 @@ class Problem:
 
         return node_array
 
+    def summary(self) -> str:
+        """Variables, bounds, dynamics and every term with its node set."""
+        from horizon.summary import problem_summary
+        return problem_summary(self)
+
     def getVariables(self, name: str = None):
         """
         Getter for a desired variable of the optimization problem.
