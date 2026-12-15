@@ -131,7 +131,7 @@ const std::vector<OptionInfo> &optionTable()
         {"ilqr.step_length", "double", "1", "Initial step length."},
         {"ilqr.step_check", "int", "1",
          "Without line search: reject a full step that increases the merit."},
-        {"ilqr.merit_weights", "string", "global",
+        {"ilqr.merit_weights", "string", "node",
          "Merit penalty weights: global (largest multiplier) or node (each "
          "node's own)."},
         {"ilqr.second_order_correction", "int", "0",

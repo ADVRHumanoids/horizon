@@ -335,7 +335,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
             "ilqr.constraint_gn_weight must be finite and nonnegative");
     }
     const auto merit_weights =
-        value_or<std::string>(opt, "ilqr.merit_weights", "global");
+        value_or<std::string>(opt, "ilqr.merit_weights", "node");
     if (merit_weights != "global" && merit_weights != "node")
     {
         throw std::invalid_argument(
