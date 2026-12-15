@@ -187,10 +187,13 @@ PYBIND11_MODULE(pyilqr, m)
         .def("setBatchedCost",
              [](IterativeLQR &solver, const std::vector<int> &nodes,
                 const std::string &name,
-                const horizon::collision::DeviceCollisionCost &cost)
+                const horizon::collision::DeviceCollisionCost &cost,
+                const std::vector<double> &node_scale)
              {
-                 solver.setBatchedCost(nodes, name, cost);
-             })
+                 solver.setBatchedCost(nodes, name, cost, 0, node_scale);
+             },
+             py::arg("nodes"), py::arg("name"), py::arg("cost"),
+             py::arg("node_scale") = std::vector<double>{})
         .def(
             "setBatchedInequality",
             [](IterativeLQR &solver, const std::vector<int> &nodes,

@@ -33,6 +33,7 @@ def build(options, robot, q0, geometry):
     v = problem.createInputVariable("v", robot.nv)
     q.setBounds(robot.lower_position_limit, robot.upper_position_limit)
     v.setBounds(-np.ones(robot.nv)*3, np.ones(robot.nv)*3)
+    problem.enforce_bounds("auglag", weight=100.)
     problem.setInitialState(q0)
     q.setInitialGuess(q0)
     problem.setDiscreteDynamics(robot.integrate(q, problem.getDt()*v))
@@ -41,28 +42,39 @@ def build(options, robot, q0, geometry):
 
     # Fixed feet, as in lesson 11.
     points = robot.framePositions(frames, q)
-    problem.createConstraint("feet", cs.vertcat(*[points[:, i]-initial[i] for i in range(4)]),
-                             nodes=range(1, n+1))
+    problem.constraint("feet", cs.vertcat(*[points[:, i] for i in range(4)]), nodes=range(1, n+1),
+                       target=initial[:4].ravel())
 
     # The target is a parameter with one value per node, so the controller can
     # hand it the reference over the whole prediction horizon. Tracking is a
     # residual, not a hard constraint: a dragged target may be out of reach.
     target = problem.createParameter("tool_target", 3)
     target.assign(np.tile(initial[4][:, None], (1, n+1)))
-    problem.createResidual("track", options.track_weight*(points[:, 4]-target)/np.sqrt(2*(n+1)),
-                           nodes=range(1, n+1))
+    # Tracked over the motion and, as one more interval, at the final node.
+    dt = options.dt
+    problem.residual("track", points[:, 4] - target, weight=options.track_weight, over=range(1, n))
+    problem.residual("track_final", points[:, 4] - target, weight=options.track_weight*np.sqrt(dt),
+                     at="final")
 
     # Base velocity costs 100x joint velocity, so the arm does the reaching.
     effort_weight = np.ones(robot.nv)
     effort_weight[:6] = 100.0
-    problem.createIntermediateResidual("effort", .05*effort_weight*v/np.sqrt(2*n))
+    problem.residual("effort", effort_weight*v, weight=.05)
 
     # Weakly pull the joints back to the initial posture, so redundant motion
     # (base sway, elbow) unwinds once the target is reached. The floating base
     # (q[:7]) is left out: the feet constraints already hold it.
     if options.posture_weight > 0:
-        problem.createResidual("posture", options.posture_weight*(q[7:]-q0[7:])/np.sqrt(2*(n+1)),
-                               nodes=range(1, n+1))
+        problem.residual("posture", q[7:] - q0[7:], weight=options.posture_weight, over=range(1, n))
+        problem.residual("posture_final", q[7:] - q0[7:], weight=options.posture_weight*np.sqrt(dt),
+                         at="final")
+
+    # Self-collision, batched on the Kokkos backend (as in lesson 11).
+    collision = robot.raw.deviceCollisionCost(
+        spheres=geometry.native, pairs=self_collision_pairs(geometry, disabled_pairs=options.policy),
+        weight=10000., margin=.01, smoothing=.001)
+    problem.device_cost("self_collision", collision, robot=robot, q=q, weight=1/(n*dt), over=range(n))
+    problem.device_cost("self_collision_final", collision, robot=robot, q=q, weight=1., at="final")
 
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={
         "ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
@@ -71,14 +83,9 @@ def build(options, robot, q0, geometry):
         "ilqr.merit_weights": "node",
         "ilqr.constr_decomp_type": "qr", "ilqr.constraint_violation_threshold": 1e-7,
         "ilqr.defect_norm_threshold": 1e-7,
-        "ilqr.enable_auglag": True, "ilqr.rho_base": 100.0,
-        "ilqr.exact_residual_hessian": ["track"],
+        "ilqr.exact_residual_hessian": ["track", "track_final"],
         # Real-time iteration: each solve() is one warm-started step.
         "ilqr.rti": True})
-    collision = robot.raw.deviceCollisionCost(
-        spheres=geometry.native, pairs=self_collision_pairs(geometry, disabled_pairs=options.policy),
-        weight=10000., margin=.01, smoothing=.001)
-    solver.ilqr.setBatchedCost(list(range(n+1)), "self_collision", collision)
     solver.set_iteration_callback(lambda _: True)
     return problem, solver, q, v, target, frames, initial, collision
 

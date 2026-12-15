@@ -301,7 +301,8 @@ class HorizonPythonInterop(unittest.TestCase):
             problem.createFinalCost("goal", 10*cs.sumsqr(x - [np.cos(2.5), np.sin(2.5)]))
             problem.createIntermediateCost("effort", 1e-2*cs.sumsqr(u))
             solver = Solver.make_solver("ilqr", problem, {
-                "ilqr.max_iter": 300, "ilqr.hxx_reg": 0., "ilqr.merit_weights": weights})
+                "ilqr.max_iter": 300, "ilqr.hxx_reg": 0., "ilqr.merit_weights": weights,
+                "ilqr.merit_der_threshold": 1e-9})
             iterations = []
             solver.set_iteration_callback(lambda fp: iterations.append(fp.iter) or True)
             self.assertTrue(solver.solve())

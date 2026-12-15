@@ -7,7 +7,7 @@ MX-based problem.
 import casadi as cs
 import numpy as np
 
-from horizon.examples.native.support import parse_options, configure_logging
+from horizon.examples.native.support import parse_options
 from horizon.problem import Problem
 from horizon.robot import NativeRobot
 from horizon.solvers import Solver
@@ -34,23 +34,25 @@ def main():
     target.assign(destination)
 
     # Add the running objective and task-specific terms.
-    problem.createIntermediateResidual("effort", 0.1 * u)
-    problem.createFinalResidual("tracking", 10 * (robot.framePositions(["tool"], q)[:, 0] - target))
+    tool = robot.frame("tool")
+    problem.residual("effort", u, weight=.45)
+    problem.residual("tracking", tool.position(q) - target, weight=14, at="final")
 
     # Configure iLQR and its numerical tolerances.
-    solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads})
+    solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
+        "ilqr.print_level": 0 if options.quiet else 1})
 
-    # Solve; iLQR prints iteration progress by default.
-    configure_logging(solver, options)
-    solver.solve()
+    # Solve; iLQR prints iteration progress unless print_level is 0.
+    solution = solver.solve()
+    print(solution)
 
     # Check that the computed motion achieved the task.
-    final = solver.getSolutionDict()["q"][:, -1]
+    final = solution["q"][:, -1]
     error = np.linalg.norm(robot.framePositions(["tool"], final).reshape(3) - destination)
     print(f"Tool error: {error:g}")
     if options.visualize:
         from horizon.examples.native.visualization import visualize_robot
-        visualize_robot(robot, urdf, solver.getSolutionDict()["q"], options.dt, options, target=destination)
+        visualize_robot(robot, urdf, solution["q"], options.dt, options, target=destination)
     return 0 if error < 0.01 else 1
 
 

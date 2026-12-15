@@ -23,7 +23,7 @@ class Solver(ABC):
     def make_solver(cls, 
                     type: str,
                     prb: Problem,
-                    opts: Dict = None, **kwargs) -> 'Solver':
+                    opts: Dict = None, *, preset: str = None, **kwargs) -> 'Solver':
         """
         Construct a solver from its type name
 
@@ -32,9 +32,15 @@ class Solver(ABC):
             prb (Problem): the horizon's problem instance to be solved
             dt (float): the discretization step, None if not needed
             opts (Dict, optional): A solver-dependent Dict of options. Defaults to None.
+            preset (str, optional): a named option set (horizon.solvers.presets), under opts.
             **kwargs: iLQR function_manager/dynamics/state_space; IPOPT gauss_newton/function_manager/dynamics.
         """
         opts = dict(opts or {})
+        preset_info = None
+        if preset is not None:
+            from .presets import apply_preset
+            opts = apply_preset(type, preset, opts)
+            preset_info = opts.pop("_preset")
         from ._native_problem import prepare
         native_compilation = prepare(prb, type, opts, kwargs)
         if kwargs and type not in ('ilqr', 'ipopt'):
@@ -63,6 +69,7 @@ class Solver(ABC):
         if native_compilation is not None and type == "ilqr":
             native_compilation.attach(ret)
         ret.type = type
+        ret.preset = preset_info
         return ret
 
 

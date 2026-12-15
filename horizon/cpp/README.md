@@ -169,9 +169,10 @@ enforced: the solver warns once.
 ## Adaptive regularization
 
 `ilqr.regularization` chooses how the line search updates `hxx_reg`.
-`legacy` (default) multiplies it by `hxx_reg_growth_factor` when the line
-search fails and divides it by the cube root of that factor after a step with
-`alpha > 0.1`. `adaptive` updates it Levenberg-Marquardt style from the ratio
+`legacy` multiplies it by `hxx_reg_growth_factor` when the line search fails
+and divides it by the cube root of that factor after a step with
+`alpha > 0.1`. `adaptive` (the default since December 2026) updates it
+Levenberg-Marquardt style from the ratio
 of the actual to the predicted merit reduction of the accepted trial, with
 the quadratic model's prediction `-(a m' + a^2/2 d'Hd)` (`H` the
 unregularized cost Hessian; the linearized violation falls linearly). A full

@@ -9,7 +9,6 @@ import numpy as np
 
 from horizon.examples.native.support import (
     parse_options,
-    configure_logging,
     standing_configuration,
     contact_equilibrium,
 )
@@ -50,32 +49,33 @@ def main():
                                        for frame in contacts])
 
     # A floating base has no actuators: its first six generalized forces vanish.
-    problem.createConstraint("underactuation", generalized[:6], nodes=range(n))
-    problem.createConstraint("contact_acceleration", contact_acceleration, nodes=range(n))
+    problem.constraint("underactuation", generalized[:6], nodes="running")
+    problem.constraint("contact_acceleration", contact_acceleration, nodes="running")
 
     # Integrate configuration on its manifold and velocity in tangent space.
     problem.setDiscreteDynamics(cs.vertcat(robot.integrate(q, dt*v + .5*dt**2*acceleration),
                                           v + dt*acceleration))
 
     # Add the running objective and task-specific terms.
-    problem.createIntermediateResidual("velocity", v)
-    problem.createIntermediateResidual("acceleration", .01*acceleration)
-    problem.createIntermediateResidual("forces", .001*(forces-force0))
+    # Running terms integrate over time; at="final" terms apply once.
+    problem.residual("velocity", v, weight=6.3)
+    problem.residual("acceleration", acceleration, weight=.063)
+    problem.residual("forces", forces - force0, weight=.0063)
     joint = robot.joint_iq("shoulder_pitch_1")
-    problem.createFinalResidual("terminal_position", 50*(q[joint] - q0[joint] - .02))
-    problem.createFinalResidual("terminal_velocity", 100*v)
+    problem.residual("terminal_position", q[joint] - q0[joint] - .02, weight=70, at="final")
+    problem.residual("terminal_velocity", v, weight=140, at="final")
 
     # Configure iLQR and its numerical tolerances.
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
+        "ilqr.print_level": 0 if options.quiet else 1,
         "ilqr.enable_gn": True, "ilqr.huu_reg": 1e-4, "ilqr.constr_decomp_type": "qr",
         "ilqr.constraint_violation_threshold": 1e-7})
 
-    # Solve; iLQR prints iteration progress by default.
-    configure_logging(solver, options)
-    solver.solve()
+    # Solve; iLQR prints iteration progress unless print_level is 0.
+    solution = solver.solve()
+    print(solution)
 
     # Check the physical residuals and resulting motion.
-    solution = solver.getSolutionDict()
     q1, v1 = solution["q"][:, -1], solution["v"][:, -1]
     residual = max(np.linalg.norm(robot.inverseDynamics(state, velocity, a, f, contacts)[:6])
                    for state, velocity, a, f in zip(solution["q"].T, solution["v"].T,
@@ -92,7 +92,7 @@ def main():
     print(f"Joint displacement: {displacement:g}; terminal speed: {np.linalg.norm(v1):g}; dynamics residual: {residual:g}")
     if options.visualize:
         from horizon.examples.native.visualization import visualize_robot
-        visualize_robot(robot, urdf, solver.getSolutionDict()["q"], options.dt, options)
+        visualize_robot(robot, urdf, solution["q"], options.dt, options)
     return 0 if displacement > .015 and np.linalg.norm(v1) < 1e-3 and residual < 1e-6 and drift < .001 and contact_error < 1e-6 else 1
 
 

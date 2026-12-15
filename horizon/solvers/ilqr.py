@@ -43,6 +43,11 @@ class SolverILQR(Solver):
             if isinstance(names, (list, tuple, set)):
                 filtered_opts['ilqr.exact_residual_hessian'] = ','.join(names)
 
+        # Bound and inequality enforcement declared on the problem: check it
+        # against the step and add the options it implies.
+        from horizon import terms
+        filtered_opts = terms.ilqr_options(prb, filtered_opts or {})
+
         # init base class
         super().__init__(prb, filtered_opts)
 
@@ -114,6 +119,9 @@ class SolverILQR(Solver):
         self._set_constraint()
         self._set_cost()
         self._set_bounds()
+        terms.attach_ilqr(prb, self)
+        for name, (l1, l2) in terms.soft_weights(prb).items():
+            self.ilqr.setInequalitySoftness(name, l1, l2)
         
         # set a default iteration callback
         self.plot_iter = False

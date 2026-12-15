@@ -149,7 +149,7 @@ const std::vector<OptionInfo> &optionTable()
          "Debug: compare merit slopes with finite differences (k >= 2: also "
          "profile every k iterations)."},
         // regularization
-        {"ilqr.regularization", "string", "legacy",
+        {"ilqr.regularization", "string", "adaptive",
          "hxx_reg update: legacy (grow on failure, shrink on alpha > 0.1) or "
          "adaptive (actual vs predicted merit reduction)."},
         {"ilqr.hxx_reg", "double", "0", "Initial state Hessian regularization."},

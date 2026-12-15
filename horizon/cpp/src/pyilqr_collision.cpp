@@ -41,6 +41,7 @@ void bindIlqrCollision(py::module_ &m)
                                        stats.derivative_batches);
              })
         .def("tangent_size", &DeviceCollisionCost::tangentSize)
+        .def("state_size", &DeviceCollisionCost::stateSize)
         // Evaluate the cost outside iLQR (e.g. to give another solver the
         // same function): states holds one column per node. Returns the
         // per-node values and, with derivatives, the tangent gradients

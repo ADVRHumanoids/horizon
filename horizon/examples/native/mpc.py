@@ -8,8 +8,9 @@ control loop, which is what it teaches.
 import numpy as np
 
 
-def add_options(parser):
-    """Lesson 12/13 command-line options, passed to parse_options(configure=)."""
+def add_options(parser, track_weight=30., posture_weight=.3):
+    """Lesson 12/13 command-line options, passed to parse_options(configure=).
+    Weights follow the term convention: running terms integrate over time."""
     parser.add_argument("--interactive", action="store_true",
                         help="track a Viser gizmo instead of the circle (implies a live viewer)")
     parser.add_argument("--duration", type=float, default=8.,
@@ -18,9 +19,9 @@ def add_options(parser):
                         help="iLQR iterations per control tick; default 1 (real-time iteration) "
                              "for the circle, 3 with --interactive so the feet stay fixed when "
                              "the gizmo jumps")
-    parser.add_argument("--track-weight", type=float, default=30.,
-                        help="tool tracking residual weight")
-    parser.add_argument("--posture-weight", type=float, default=.3,
+    parser.add_argument("--track-weight", type=float, default=track_weight,
+                        help="tool tracking weight (running; the final node counts as one more interval)")
+    parser.add_argument("--posture-weight", type=float, default=posture_weight,
                         help="weight of the joint posture residual towards the initial pose (0: off)")
     parser.add_argument("--target-speed", type=float, default=.3,
                         help="speed limit [m/s] of the interactive target following the gizmo")

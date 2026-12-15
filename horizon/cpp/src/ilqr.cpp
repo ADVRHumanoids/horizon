@@ -190,7 +190,7 @@ IterativeLQR::IterativeLQR(cs::Function fdyn, int N, OptionDict opt,
     }
     {
         const auto regularization =
-            value_or<std::string>(opt, "ilqr.regularization", "legacy");
+            value_or<std::string>(opt, "ilqr.regularization", "adaptive");
         if (regularization != "legacy" && regularization != "adaptive")
         {
             throw std::invalid_argument(

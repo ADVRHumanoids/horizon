@@ -6,7 +6,7 @@ import casadi as cs
 import numpy as np
 
 from horizon.collision import CollisionSpheres, environment_collision
-from horizon.examples.native.support import parse_options, configure_logging
+from horizon.examples.native.support import parse_options
 from horizon.problem import Problem
 from horizon.robot import NativeRobot
 from horizon.solvers import Solver, pyilqr
@@ -24,6 +24,8 @@ def main():
     problem.setDiscreteDynamics(robot.step(q, u, options.dt))
     problem.setInitialState(np.zeros(robot.nq))
     u.setBounds(-np.ones(robot.nv), np.ones(robot.nv))
+    # Speed limits as a quadratic penalty on the violation (weight 1000).
+    problem.enforce_bounds("penalty", weight=1e3)
 
     # Seed a feasible bend around the obstacle, avoiding a symmetric collision.
     waypoint = np.array([-.15, 1.15])
@@ -44,29 +46,31 @@ def main():
     destination = robot.framePositions(["tool"], goal).reshape(3)
     target = problem.createParameter("target", 3)
     target.assign(destination)
-    problem.createIntermediateResidual("effort", .1*u)
-    problem.createFinalResidual("tracking", 10*(robot.framePositions(["tool"], q)[:, 0] - target))
+    problem.residual("effort", u, weight=.45)
+    problem.residual("tracking", robot.frame("tool").position(q) - target, weight=14, at="final")
 
     # Penalize low clearance at knots and at three points within each interval.
-    # These are soft costs; the denser check below is still only sampled.
-    problem.createResidual("collision", 100*cs.fmax(.03 - clearance, 0))
+    # These are soft penalties; the denser check below is still only sampled.
+    problem.inequality("collision", clearance, lower=.03, enforce="penalty", weight=140)
     between = cs.vertcat(*[
         environment_collision(robot, robot.integrate(q, options.dt*fraction*u), tool, obstacle)
         for fraction in (.25, .5, .75)
     ])
-    problem.createIntermediateResidual("between_knots", 100*cs.fmax(.03 - between, 0))
+    problem.inequality("between_knots", between, lower=.03, nodes="running", enforce="penalty",
+                       weight=140)
 
     # Solve and report the tool's progress and sampled clearance.
     solver = Solver.make_solver(type="ilqr", prb=problem,
-        opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads})
-    configure_logging(solver, options)
-    solver.solve()
-    states = solver.getSolutionDict()["q"]
+        opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
+        "ilqr.print_level": 0 if options.quiet else 1})
+    solution = solver.solve()
+    print(solution)
+    states = solution["q"]
     final = robot.framePositions(["tool"], states[:, -1]).reshape(3)
     error = np.linalg.norm(final - destination)
     sampled = []
     defects = []
-    controls = solver.getSolutionDict()["u"]
+    controls = solution["u"]
     for start, end, velocity in zip(states.T[:-1], states.T[1:], controls.T):
         prediction = robot.integrate(start, options.dt*velocity)
         defects.append(np.linalg.norm(robot.difference(prediction, end)))

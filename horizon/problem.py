@@ -819,6 +819,47 @@ class Problem:
 
         return node_array
 
+    # Weighted terms with an explicit time convention (see horizon.terms) ---
+
+    def residual(self, name, r, weight=1., over=None, at=None):
+        """Least squares: over= intervals, sum dt_k 1/2 w^2 |r_k|^2 (default
+        every interval); at= nodes ('final', 'initial', a list), 1/2 w^2 |r|^2."""
+        from horizon import terms
+        return terms.residual(self, name, r, weight, over, at)
+
+    def cost(self, name, l, weight=1., over=None, at=None):
+        """Scalar: over= intervals, sum dt_k w l_k; at= nodes, w l."""
+        from horizon import terms
+        return terms.cost(self, name, l, weight, over, at)
+
+    def constraint(self, name, g, nodes=None, target=0.):
+        """Equality g = target on nodes (default all)."""
+        from horizon import terms
+        return terms.constraint(self, name, g, nodes, target)
+
+    def inequality(self, name, g, lower=-np.inf, upper=np.inf, nodes=None, enforce="hard",
+                   weight=None, l1=0., over=None):
+        """lower <= g <= upper, enforced 'hard', 'soft' or as a 'penalty'."""
+        from horizon import terms
+        return terms.inequality(self, name, g, lower, upper, nodes, enforce, weight, l1, over)
+
+    def device_cost(self, name, cost, *, robot, q, weight=1., over=None, at=None):
+        """A device (Kokkos) cost c(q): over= sum dt_k w c(q_k), at= w c(q_k)."""
+        from horizon import terms
+        terms.device_cost(self, name, cost, robot=robot, q=q, weight=weight, over=over, at=at)
+
+    def device_inequality(self, name, rows, lower, *, robot, q, nodes=None, over=None,
+                          enforce="hard", weight=None, l1=0.):
+        """Device rows g(q) >= lower, hard or soft rows of iLQR's HPIPM step."""
+        from horizon import terms
+        terms.device_inequality(self, name, rows, lower, robot=robot, q=q, nodes=nodes, over=over,
+                                enforce=enforce, weight=weight, l1=l1)
+
+    def enforce_bounds(self, how="hard", weight=None):
+        """How state/input bounds act: 'hard' or 'penalty' (weight)."""
+        from horizon import terms
+        terms.enforce_bounds(self, how, weight)
+
     def summary(self) -> str:
         """Variables, bounds, dynamics and every term with its node set."""
         from horizon.summary import problem_summary

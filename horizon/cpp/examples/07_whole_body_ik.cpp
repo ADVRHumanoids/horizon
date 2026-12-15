@@ -56,6 +56,8 @@ int main(int argc, char **argv)
     horizon::IterativeLQR solver(
         functions, "dynamics", N,
         {{"ilqr.n_threads", options.threads},
+         // Joint and speed limits: a quadratic penalty on their violation.
+         {"ilqr.rho_base", 1e3},
          {"ilqr.constr_decomp_type", std::string("svd")},
          {"ilqr.huu_reg", .001 / N},
          {"ilqr.constraint_violation_threshold", 1e-7},

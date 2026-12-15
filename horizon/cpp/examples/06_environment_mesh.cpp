@@ -84,7 +84,10 @@ int main(int argc, char **argv)
     }
 
     horizon::IterativeLQR solver(functions, "dynamics", N,
-                                 {{"ilqr.n_threads", options.threads}}, space);
+                                 {{"ilqr.n_threads", options.threads},
+                                  // The speed limits below act as a quadratic
+                                  // penalty on their violation.
+                                  {"ilqr.rho_base", 1e3}}, space);
     solver.setResidual(horizon::Nodes::running(), functions, "effort");
     solver.setResidual(horizon::Nodes::running(), functions, "between_knots");
     solver.setResidual(horizon::Nodes::all(), functions, "collision");

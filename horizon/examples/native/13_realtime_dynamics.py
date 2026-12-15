@@ -96,6 +96,8 @@ def build(options, robot, q0, force0, geometry):
     if not options.bilateral:
         lower[2::3] = 0.
     f.setBounds(lower, np.full(3*len(CONTACTS), np.inf))
+    # Every bound through iLQR's augmented Lagrangian (penalty weight from 100).
+    problem.enforce_bounds("auglag", weight=100.)
 
     # Semi-implicit (symplectic) Euler: update the velocity, then move the
     # configuration on its manifold with the new velocity. Averaging old and
@@ -107,7 +109,7 @@ def build(options, robot, q0, force0, geometry):
     # Inverse dynamics with the foot forces: the six floating-base rows have no
     # actuator, so they must vanish. The joint rows are the motor torques.
     generalized = robot.inverseDynamics(q, v, a, f, CONTACTS)
-    problem.createConstraint("underactuation", generalized[:6], nodes=range(n))
+    problem.constraint("underactuation", generalized[:6], nodes="running")
 
     # Feet stay put, constrained at position level as in lesson 12. The
     # integrator moves q[k+1] by dt**2 a[k], so each node's foot positions
@@ -118,24 +120,28 @@ def build(options, robot, q0, force0, geometry):
     # backward pass needs at short time steps (it fails at dt = 0.02 without).
     positions = robot.framePositions(CONTACTS, q)
     feet0 = np.asarray(robot.framePositions(CONTACTS, q0))
-    problem.createConstraint("feet", cs.vertcat(*[(positions[:, i] - feet0[:, i])/dt**2
-                                                  for i in range(len(CONTACTS))]),
-                             nodes=range(1, n+1))
+    problem.constraint("feet", cs.vertcat(*[(positions[:, i] - feet0[:, i])/dt**2
+                                            for i in range(len(CONTACTS))]),
+                       nodes=range(1, n+1))
 
     # Tool tracking with a per-node target, as in lesson 12.
     tool = robot.framePositions([TOOL], q)[:, 0]
     tool0 = np.asarray(robot.framePositions([TOOL], q0)).ravel()
     target = problem.createParameter("tool_target", 3)
     target.assign(np.tile(tool0[:, None], (1, n+1)))
-    problem.createResidual("track", options.track_weight*(tool-target)/np.sqrt(2*(n+1)),
-                           nodes=range(1, n+1))
+    # Running terms integrate over time; the final node counts as one more
+    # interval (weight times sqrt(dt)).
+    problem.residual("track", tool - target, weight=options.track_weight, over=range(1, n))
+    problem.residual("track_final", tool - target, weight=options.track_weight*np.sqrt(dt), at="final")
     # Posture towards a per-node reference set by the control loop (see
     # posture_reference); it starts at q0.
     reference = problem.createParameter("posture_reference", robot.nq)
     reference.assign(np.tile(q0[:, None], (1, n+1)))
     weights = posture_weights(options, robot)
-    problem.createResidual("posture", weights*robot.difference(reference, q)/np.sqrt(2*(n+1)),
-                           nodes=range(1, n+1))
+    posture = weights*robot.difference(reference, q)
+    # (the posture weights are relative: they are also posture_reference's metric)
+    problem.residual("posture", posture, weight=1.4, over=range(1, n))
+    problem.residual("posture_final", posture, weight=1.4*np.sqrt(dt), at="final")
 
     # Regularization: velocity, acceleration, and forces about the standing
     # equilibrium. The velocity weight is uniform: it acts as viscosity, and
@@ -143,21 +149,29 @@ def build(options, robot, q0, force0, geometry):
     # posture weights, not the motion costs, decide that the arm reaches).
     # Acceleration is not free: with the force bounds active, fast swings of
     # the free arm would otherwise buy balance through inertia.
-    problem.createResidual("velocity", .05*v/np.sqrt(2*(n+1)), nodes=range(1, n+1))
-    problem.createIntermediateResidual("acceleration", options.acceleration_weight*a/np.sqrt(2*n))
-    problem.createIntermediateResidual("forces", 1e-3*(f-force0)/np.sqrt(2*n))
+    problem.residual("velocity", v, weight=.07, over=range(1, n))
+    problem.residual("velocity_final", v, weight=.07*np.sqrt(dt), at="final")
+    problem.residual("acceleration", a, weight=options.acceleration_weight)
+    problem.residual("forces", f - force0, weight=.0014)
 
     # Keep every foot loaded by a margin, as a cost on the shortfall. As a
     # hard bound the margin can become infeasible (a joint at its limit can
     # pin the load distribution), and the solver then stalls on it.
     if not options.bilateral and options.min_normal_force > 0:
-        shortfall = cs.fmax(0, options.min_normal_force - f[2::3])
-        problem.createIntermediateResidual("load_margin", options.margin_weight*shortfall/np.sqrt(2*n))
+        problem.inequality("load_margin", f[2::3], lower=options.min_normal_force, over=range(n),
+                           enforce="penalty", weight=options.margin_weight)
 
     # End every plan at rest. Without it the 1 s horizon is myopic: when no
     # balanced posture reaches the target, momentum at the horizon end is
     # free, and the controller keeps the robot swinging instead of settling.
-    problem.createFinalResidual("terminal_velocity", options.terminal_velocity_weight*v/np.sqrt(2))
+    problem.residual("terminal_velocity", v, weight=options.terminal_velocity_weight, at="final")
+
+    # Self-collision on the configuration block of the (q, v) state.
+    collision = robot.raw.deviceCollisionCost(
+        spheres=geometry.native, pairs=self_collision_pairs(geometry, disabled_pairs=options.policy),
+        weight=10000., margin=.01, smoothing=.001, state_size=robot.nq + robot.nv)
+    problem.device_cost("self_collision", collision, robot=robot, q=q, weight=1/(n*dt), over=range(n))
+    problem.device_cost("self_collision_final", collision, robot=robot, q=q, weight=1., at="final")
 
     solver = Solver.make_solver(type="ilqr", prb=problem, opts={
         "ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
@@ -171,15 +185,9 @@ def build(options, robot, q0, force0, geometry):
         "ilqr.merit_weights": "node",
         "ilqr.constr_decomp_type": "qr", "ilqr.constraint_violation_threshold": 1e-7,
         "ilqr.defect_norm_threshold": 1e-7,
-        "ilqr.enable_auglag": True, "ilqr.rho_base": 100.0,
-        "ilqr.exact_residual_hessian": ["track"],
+        "ilqr.exact_residual_hessian": ["track", "track_final"],
         "ilqr.rti": True})
 
-    # Self-collision on the configuration block of the (q, v) state.
-    collision = robot.raw.deviceCollisionCost(
-        spheres=geometry.native, pairs=self_collision_pairs(geometry, disabled_pairs=options.policy),
-        weight=10000., margin=.01, smoothing=.001, state_size=robot.nq + robot.nv)
-    solver.ilqr.setBatchedCost(list(range(n+1)), "self_collision", collision)
     solver.set_iteration_callback(lambda _: True)
     return problem, solver, (q, v, a, f), target, reference, weights, tool0
 
@@ -275,16 +283,16 @@ def run(options):
 
 def main():
     def configure(parser):
-        mpc.add_options(parser)
+        mpc.add_options(parser, track_weight=40.)
         parser.add_argument("--leg-posture-scale", type=float, default=3.,
                             help="leg joint posture weight relative to the arm: stiffer legs keep the "
                                  "heavy base still and let the arm reach (10 lags fast targets)")
         parser.add_argument("--min-normal-force", type=float, default=30.,
                             help="load margin [N] each foot's normal force is kept above, as a cost "
                                  "(the hard bound is 0): no foot balances on the tipping edge")
-        parser.add_argument("--margin-weight", type=float, default=1.,
+        parser.add_argument("--margin-weight", type=float, default=1.4,
                             help="weight of the load margin shortfall [1/N]")
-        parser.add_argument("--acceleration-weight", type=float, default=.03,
+        parser.add_argument("--acceleration-weight", type=float, default=.04,
                             help="generalized acceleration regularization weight")
         parser.add_argument("--terminal-velocity-weight", type=float, default=10.,
                             help="weight of the zero-velocity residual at the horizon end")

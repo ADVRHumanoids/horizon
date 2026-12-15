@@ -96,6 +96,51 @@ minimum. The example requires solver convergence within the iteration limit,
 as well as successful tracking, fixed feet, and positive knot clearance.
 
 
+## Terms, weights and time
+
+The lessons state every term with an explicit weight and time convention
+(`horizon/terms.py`):
+
+```python
+problem.residual("effort", v, weight=.035)                     # sum_k dt_k 1/2 w^2 |v_k|^2
+problem.residual("target", tool - goal, weight=10, at="final") # 1/2 w^2 |r|^2 at the last node
+problem.constraint("feet", feet, nodes=range(1, n+1), target=feet0)
+problem.inequality("clearance", d, lower=.03, enforce="penalty", weight=140)
+problem.enforce_bounds("penalty", weight=1e3)                  # or "hard", "auglag"
+```
+
+- **Running terms are time integrals** (`over=`, by default every interval):
+  refining the grid or changing dt leaves the problem the same. **Point
+  terms** (`at="final"`, `"initial"`, a node or a list) are not scaled by
+  dt. A term tracked on the final node too, as in lessons 12 and 13, adds
+  an `at="final"` twin with weight `w*sqrt(dt)`: the final node counts as one
+  more interval.
+- **Inequalities say how they are enforced**: `"hard"` (rows of the HPIPM
+  step, `ilqr.step_solver = "hpipm"`; IPOPT natively), `"soft"` (elastic
+  HPIPM rows) or `"penalty"` (a residual on the violation, any backend).
+  State and input bounds take `problem.enforce_bounds(...)`. A choice the
+  solver cannot honour raises when the solver is made, naming the options
+  that would.
+- **Device (Kokkos) costs and rows** are declared on the problem too:
+  `problem.device_cost(name, cost, robot=, q=, weight=, over= | at=)` and
+  `problem.device_inequality(...)`. iLQR evaluates them natively; IPOPT
+  receives device costs through a CasADi callback (`horizon/device_terms.py`).
+- `robot.frame("tool")` gives `.position(q)`, `.pose(q)`, `.pose_error(q, target)`,
+  `.orientation_error(q, quaternion)`, `.velocity(q, v)` and `.jacobian(q)`.
+- `horizon.templates.kinematic(...)` and `contact_dynamics(...)` create the
+  variables, dynamics and initial state only (lesson 09 uses the latter);
+  `friction_pyramid(forces, mu)` gives linearized friction cones.
+- `Solver.make_solver(..., preset="offline" | "hpipm" | "realtime")` applies
+  numerical settings (tolerances, Gauss-Newton, per-node merit weights,
+  adaptive regularization) under the options you pass; `summary()` lists them.
+
+The old `createResidual`/`createCost`/`createConstraint` keep their meaning
+(each residual adds `|r|^2` per node). Weights matter only relative to each
+other for the optimum, but iLQR's thresholds and regularization are absolute:
+scaling every weight can change the iterations, and on problems with several
+local minima the result (lesson 11 changes motion between effort weights
+0.029 and 0.03).
+
 ## Solutions, summaries and viewers in your own scripts
 
 `solver.solve()` returns a `Solution`: it is truthy when the solver converged

@@ -65,8 +65,18 @@ def problem_lines(problem):
             dynamics = "not set"
     lines.append(f"Dynamics: {dynamics} on {', '.join(state) or 'no state'}; "
                  f"initial state {'fixed' if problem.getInitialState() is not None else 'free'}")
+    bounds = getattr(problem, "_bound_enforcement", None)
+    if bounds is not None:
+        how, weight = bounds
+        lines.append(f"Bounds: {how}" + (f", weight {weight:g}" if weight else ""))
+    info = getattr(problem, "_term_info", {})
     lines.append("Terms (node set; convention)")
     for name, f in problem.getCosts().items():
+        if name in info:
+            kind = "penalty" if info[name].kind == "penalty" else info[name].kind
+            lines.append(f"  {kind:10s} {name} [{f.getDim()}] at {node_ranges(f.getNodes())}; "
+                         f"{info[name].describe()}")
+            continue
         if isinstance(f, (Residual, RecedingResidual)):
             kind, convention = "residual", "adds sum over nodes of |r|^2"
         else:
@@ -79,7 +89,16 @@ def problem_lines(problem):
         except Exception:
             equality = True
         kind = "equality" if equality else "inequality"
-        lines.append(f"  {kind:10s} {name} [{f.getDim()}] at {node_ranges(f.getNodes())}")
+        enforce = f"; {info[name].describe()}" if name in info and not equality else ""
+        lines.append(f"  {kind:10s} {name} [{f.getDim()}] at {node_ranges(f.getNodes())}{enforce}")
+    for name, term in getattr(problem, "_device_terms", {}).items():
+        if term.kind == "cost":
+            convention = (f"integral of dt * w c, w = {term.weight:g}" if term.timing == "integral"
+                          else f"w c per node, w = {term.weight:g}")
+            lines.append(f"  device     {name} at {node_ranges(term.nodes)}; {convention}")
+        else:
+            lines.append(f"  device ineq {name} [{term.lower.size}] at {node_ranges(term.nodes)}; "
+                         f"{info[name].describe()}")
     return lines
 
 
@@ -92,6 +111,10 @@ def ilqr_summary(solver):
     opts = solver.opts
     get = lambda key, default: opts.get(key, default)
     lines = problem_lines(solver.prb)
+    preset = getattr(solver, "preset", None)
+    if preset is not None:
+        name, applied = preset
+        lines.append(f"Preset {name}: " + ", ".join(f"{k.removeprefix('ilqr.')}={v}" for k, v in applied.items()))
     lines.append("iLQR modelling decisions")
     gn = bool(get("ilqr.enable_gn", False))
     exact = get("ilqr.exact_residual_hessian", "")
@@ -100,7 +123,12 @@ def ilqr_summary(solver):
         hessian += f", exact for {exact}"
     lines.append(f"  residual Hessians: {hessian}")
     step = get("ilqr.step_solver", "kkt" if get("ilqr.use_kkt_solver", 0) else "riccati")
-    if step == "hpipm":
+    if getattr(solver.prb, "_bound_enforcement", None) is not None:
+        how, weight = solver.prb._bound_enforcement
+        bounds = {"hard": "hard boxes of the HPIPM QP",
+                  "auglag": f"augmented Lagrangian (rho from {weight:g})",
+                  "penalty": f"quadratic penalty, weight {weight:g}"}[how]
+    elif step == "hpipm":
         bounds = "hard rows of the HPIPM QP"
     elif get("ilqr.enable_auglag", 0):
         bounds = f"augmented Lagrangian (rho from {get('ilqr.rho_base', 1.0)})"

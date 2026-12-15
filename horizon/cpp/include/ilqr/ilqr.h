@@ -346,9 +346,12 @@ class IterativeLQR
     void addEvaluationBatch(const ilqr::EvaluationBatch &batch);
     /** State-only Gauss-Newton contribution in a contiguous tangent block.
      * The prototype is cloned; node cost objects share that solver-owned clone.
+     * node_scale (empty, or one entry per node 0..N) multiplies the cost at
+     * each node, before the solver's running/terminal normalization.
      */
     void setBatchedCost(std::vector<int> indices, const std::string &name,
-                        const ilqr::BatchedCost &batch, int tangent_offset = 0);
+                        const ilqr::BatchedCost &batch, int tangent_offset = 0,
+                        std::vector<double> node_scale = {});
     /** Batched state-only inequality rows lb <= g(x) <= ub on the given
      * nodes (upper bounds infinite), with tangent Jacobians in a contiguous
      * block: rows of the structured QP (ilqr.step_solver = hpipm), screened

@@ -12,6 +12,8 @@ class NlpsolSolver(Solver):
     def __init__(self, prb: Problem, opts: Dict, solver_plugin: str, gauss_newton=False) -> None:
 
         super().__init__(prb, opts=opts)
+        from horizon import terms
+        terms.ipopt_check(prb)
 
         # generate problem to be solved
         self.var_container = self.prb.var_container
@@ -59,6 +61,7 @@ class NlpsolSolver(Solver):
                 else:
                     scalar_costs.append(cs.sum1(cs.vec(value)))
             scalar_costs += [cs.MX(c) for c in getattr(self.prb, '_nlp_scalar_costs', ())]
+            scalar_costs += self._device_costs
             residual = cs.vertcat(*residuals)
             jac = cs.jacobian(residual, w)
             hess = 2 * cs.mtimes(jac.T, jac)
@@ -119,6 +122,9 @@ class NlpsolSolver(Solver):
         # NLP-level scalar costs over several nodes' variables (e.g. one
         # batched callback for all nodes), beside the per-node costs
         fun_list += [cs.MX(c) for c in getattr(self.prb, '_nlp_scalar_costs', ())]
+        from horizon import terms
+        self._device_costs, self._device_callbacks = terms.ipopt_costs(self.prb)  # keep callbacks alive
+        fun_list += self._device_costs
 
         # if it is empty, just set j to []
         j = cs.sum1(cs.veccat(*fun_list)) if fun_list else []
@@ -154,6 +160,7 @@ class NlpsolSolver(Solver):
 
         # solve
         sol = self.solver(**self.dict_sol)
+        self.objective = float(sol['f'])
 
         if self.cond_warm_start:
             self.dict_sol['lam_x0'] = sol['lam_x']

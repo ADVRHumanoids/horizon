@@ -8,7 +8,7 @@ import casadi as cs
 import numpy as np
 
 from horizon.collision import CollisionSpheres, self_collision
-from horizon.examples.native.support import parse_options, configure_logging
+from horizon.examples.native.support import parse_options
 from horizon.problem import Problem
 from horizon.robot import NativeRobot
 from horizon.solvers import Solver
@@ -35,32 +35,35 @@ def main():
     target.assign(destination)
 
     # Add the running objective and task-specific terms.
-    problem.createIntermediateResidual("effort", 0.1 * u)
+    tool = robot.frame("tool")
+    problem.residual("effort", u, weight=.45)
 
     # Describe the robot with link-local collision spheres.
     geometry = CollisionSpheres([("base", [0, 0, 0], 0.05), ("tool", [0, 0, 0], 0.05)])
     clearance = self_collision(robot, q, geometry)
 
-    # A soft hinge cost penalizes clearances below the margin.
-    problem.createResidual("collision", 100 * cs.fmax(1.9 - clearance, 0))
-    problem.createFinalResidual("tracking", 10 * (robot.framePositions(["tool"], q)[:, 0] - target))
+    # Keep the clearance above 1.9 at every node, as a quadratic penalty on
+    # the violation (1/2 w^2 max(0, 1.9 - clearance)^2 per node).
+    problem.inequality("collision", clearance, lower=1.9, enforce="penalty", weight=140)
+    problem.residual("tracking", tool.position(q) - target, weight=14, at="final")
 
     # Configure iLQR and its numerical tolerances.
-    solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads})
+    solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
+        "ilqr.print_level": 0 if options.quiet else 1})
 
-    # Solve; iLQR prints iteration progress by default.
-    configure_logging(solver, options)
-    solver.solve()
+    # Solve; iLQR prints iteration progress unless print_level is 0.
+    solution = solver.solve()
+    print(solution)
 
     # Check that the computed motion achieved the task.
-    final = solver.getSolutionDict()["q"][:, -1]
+    final = solution["q"][:, -1]
     error = np.linalg.norm(robot.framePositions(["tool"], final).reshape(3) - destination)
     distance = min(self_collision(robot, state, geometry)[0]
-                   for state in solver.getSolutionDict()["q"].T)
+                   for state in solution["q"].T)
     print(f"Tool error: {error:g}; minimum knot clearance: {distance:g}")
     if options.visualize:
         from horizon.examples.native.visualization import visualize_robot
-        visualize_robot(robot, urdf, solver.getSolutionDict()["q"], options.dt, options, target=destination, collision_spheres=geometry)
+        visualize_robot(robot, urdf, solution["q"], options.dt, options, target=destination, collision_spheres=geometry)
     return 0 if distance > 1.895 and error < .1 else 1
 
 

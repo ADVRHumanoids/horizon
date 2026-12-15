@@ -1,6 +1,8 @@
 #include "horizon/codegen_function.h"
 #include "ilqr/casadi_function.h"
 #include "ilqr/ilqr_impl.h"
+#include <algorithm>
+#include <cmath>
 #include <set>
 
 void IterativeLQR::addEvaluationBatch(const ilqr::EvaluationBatch &batch)
@@ -98,9 +100,18 @@ void IterativeLQR::prepare_batched_inequalities(const Eigen::MatrixXd &states,
 void IterativeLQR::setBatchedCost(std::vector<int> indices,
                                   const std::string &name,
                                   const ilqr::BatchedCost &prototype,
-                                  int offset)
+                                  int offset, std::vector<double> node_scale)
 {
     validateIndices(indices);
+    if (!node_scale.empty() &&
+        (node_scale.size() != std::size_t(_N + 1) ||
+         std::any_of(node_scale.begin(), node_scale.end(),
+                     [](double s) { return !(std::isfinite(s) && s >= 0); })))
+    {
+        throw std::invalid_argument(
+            "batched cost '" + name +
+            "': node_scale needs N + 1 finite, nonnegative entries");
+    }
     if (indices.empty() || name.empty() || _cost_map.count(name) ||
         prototype.stateSize() != _ns || offset < 0 ||
         prototype.tangentSize() < 1 || offset > _nx - prototype.tangentSize())
@@ -114,6 +125,11 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
         std::string name;
         int offset;
         std::vector<int> node_to_batch;
+        std::vector<double> node_scale; // empty: 1 at every node
+        double scale(int k) const
+        {
+            return node_scale.empty() ? 1.0 : node_scale[k];
+        }
         std::function<void(const std::vector<int> &)> synchronize;
         void synchronizeIndices(int N) override
         {
@@ -138,7 +154,7 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
         }
         double evaluate(VecConstRef, VecConstRef, int k) override
         {
-            return _cost_eval = batch->value(node_to_batch.at(k));
+            return _cost_eval = scale(k) * batch->value(node_to_batch.at(k));
         }
         void quadratize(VecConstRef, VecConstRef, int, Eigen::MatrixXd &,
                         Eigen::MatrixXd &, Eigen::MatrixXd &) override
@@ -152,17 +168,18 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
                              Eigen::MatrixXd &, Eigen::MatrixXd &,
                              Eigen::VectorXd &q, Eigen::VectorXd &) override
         {
+            const double s = scale(k);
             k = node_to_batch.at(k);
-            _cost_eval = batch->value(k);
+            _cost_eval = s * batch->value(k);
             const int n = batch->tangentSize();
-            q.segment(offset, n) += batch->gradient(k);
+            q.segment(offset, n) += s * batch->gradient(k);
             const auto h = batch->packedHessian(k);
             int entry = 0;
             for (int i = 0; i < n; ++i)
             {
                 for (int j = i; j < n; ++j)
                 {
-                    const double v = h[entry++];
+                    const double v = s * h[entry++];
                     Q(offset + i, offset + j) += v;
                     if (i != j)
                     {
@@ -177,6 +194,7 @@ void IterativeLQR::setBatchedCost(std::vector<int> indices,
     entity->batch = std::shared_ptr<ilqr::BatchedCost>(prototype.clone());
     entity->name = name;
     entity->offset = offset;
+    entity->node_scale = std::move(node_scale);
     entity->indices = std::move(indices);
     entity->node_to_batch.assign(_N + 1, -1);
     bool full = entity->indices.size() == std::size_t(_N + 1);

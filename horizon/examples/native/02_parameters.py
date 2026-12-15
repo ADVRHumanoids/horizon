@@ -6,7 +6,7 @@ optimization problem.
 import casadi as cs
 import numpy as np
 
-from horizon.examples.native.support import parse_options, configure_logging
+from horizon.examples.native.support import parse_options
 from horizon.problem import Problem
 from horizon.solvers import Solver
 
@@ -28,25 +28,27 @@ def main():
     problem.setInitialState(np.zeros(3))
 
     # Add the running objective and task-specific terms.
-    problem.createIntermediateResidual("effort", 0.1 * u)
+    # Running terms integrate over time; at="final" terms apply once.
+    problem.residual("effort", u, weight=.45)
     destination = np.array([1, 0, 0])
     target = problem.createParameter("target", 3)
     target.assign(destination)
-    problem.createFinalResidual("tracking", 10 * (x - target))
+    problem.residual("tracking", x - target, weight=14, at="final")
 
     # Configure iLQR and its numerical tolerances.
-    solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads})
+    solver = Solver.make_solver(type="ilqr", prb=problem, opts={"ilqr.max_iter": options.max_iterations, "ilqr.n_threads": options.threads,
+        "ilqr.print_level": 0 if options.quiet else 1})
 
-    # Solve; iLQR prints iteration progress by default.
-    configure_logging(solver, options)
-    solver.solve()
+    # Solve; iLQR prints iteration progress unless print_level is 0.
+    solution = solver.solve()
+    print(solution)
 
     # Check that the computed motion achieved the task.
-    final = solver.getSolutionDict()["x"][:, -1]
+    final = solution["x"][:, -1]
     print(f"Final pose: {final}")
     if options.visualize:
         from horizon.examples.native.visualization import visualize_drive
-        visualize_drive(solver.getSolutionDict()["x"], options.dt, options, target=destination)
+        visualize_drive(solution["x"], options.dt, options, target=destination)
     return 0 if abs(final[0] - destination[0]) < 0.01 else 1
 
 

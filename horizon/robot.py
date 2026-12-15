@@ -61,6 +61,13 @@ class NativeRobot:
     def difference(self, first, second):
         return self._operation("difference", (first, second))
 
+    def frame(self, name):
+        """A view of one frame: position, pose, errors, velocity, Jacobian."""
+        return Frame(self, name)
+
+    def frames(self, *names):
+        return [Frame(self, name) for name in names]
+
     def framePose(self, frame, q):
         return self._operation("framePose", (q,), (frame,))
 
@@ -144,3 +151,43 @@ def _matrix_operation(name, rows):
 
 for _name, _rows in (("massMatrix", None), ("crba", None), ("centroidalMap", 6), ("ccrba", 6)):
     setattr(NativeRobot, _name, _matrix_operation(_name, _rows))
+
+
+class Frame:
+    """One robot frame, for terms that read like the modelling decision:
+
+        tool = robot.frame("tool")
+        problem.residual("reach", tool.position(q) - target, weight=10, at="final")
+        problem.residual("align", tool.orientation_error(q, quaternion), weight=2, at="final")
+    """
+
+    def __init__(self, robot, name):
+        self.robot, self.name = robot, name
+
+    def __repr__(self):
+        return f"Frame({self.name!r})"
+
+    def position(self, q):
+        """World position (3)."""
+        return self.robot.framePositions([self.name], q)[:, 0]
+
+    def pose(self, q):
+        """Position and quaternion (x, y, z, w): 7 entries."""
+        return self.robot.framePose(self.name, q)
+
+    def pose_error(self, q, target):
+        """[p - p_target; log3(R_target^T R)] (6) for a 7-entry target pose."""
+        return self.robot.framePoseError(self.name, q, target)
+
+    def orientation_error(self, q, quaternion):
+        """log3(R_target^T R) [rad] (3) for a target quaternion (x, y, z, w)."""
+        target = cs.vertcat(cs.DM.zeros(3), quaternion) if isinstance(quaternion, (cs.MX, cs.SX)) \
+            else np.r_[np.zeros(3), np.asarray(quaternion, float).ravel()]
+        return self.pose_error(q, target)[3:]
+
+    def velocity(self, q, v, reference=pyilqr.LOCAL_WORLD_ALIGNED):
+        """Spatial velocity (6: linear, angular)."""
+        return self.robot.frameVelocity(self.name, q, v, reference)
+
+    def jacobian(self, q, reference=pyilqr.LOCAL_WORLD_ALIGNED):
+        return self.robot.jacobian(self.name, q, reference)

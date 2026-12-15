@@ -159,6 +159,58 @@ class DeviceCollisionRows(unittest.TestCase):
         del riccati, hpipm, rows, context, soft_problem
         gc.collect()
 
+    def _reach(self, backend_weight=1.):
+        from horizon import templates
+        robot, c, n = self.robot, self.context, 8
+        problem, q, v = templates.kinematic(robot, n, .1, c["q0"])
+        tool = robot.frame("dagana_1_base")
+        target = np.asarray(tool.position(c["q0"])).ravel() + [.25, .1, .1]
+        problem.residual("effort", v)
+        problem.residual("reach", tool.position(q) - target, weight=20, at="final")
+        env = robot.raw.deviceCollisionCost(spheres=c["upper"].native, pairs=[], grid=c["sdf"],
+                                            weight=1e3, margin=.05, smoothing=.005, state_size=robot.nq)
+        problem.device_cost("environment", env, robot=robot, q=q, weight=2., over=range(1, n))
+        problem.device_cost("environment_final", env, robot=robot, q=q, weight=1., at="final")
+        return problem, q, v
+
+    def test_device_costs_follow_the_time_convention_on_both_backends(self):
+        from horizon.solvers import Solver
+        problem, q, v = self._reach()
+        solution = Solver.make_solver("ilqr", problem, {"ilqr.print_level": 0, "ilqr.max_iter": 100},
+                                      preset="offline").solve()
+        self.assertTrue(solution)
+        self.assertIn("integral of dt * w c, w = 2", problem.summary())
+        # IPOPT's objective at iLQR's optimum: the same function, scaled alike.
+        problem, q, v = self._reach()
+        q.setInitialGuess(solution["q"])
+        v.setInitialGuess(solution["v"])
+        ipopt = Solver.make_solver("ipopt", problem, {"ipopt.print_level": 0, "print_time": 0,
+                                                      "ipopt.max_iter": 0})
+        ipopt.solve()
+        self.assertAlmostEqual(ipopt.objective, solution.cost, delta=1e-10 * solution.cost)
+        self.assertGreater(solution.cost, .5)  # the collision cost is active (0.04 without it)
+        del ipopt, problem, q, v
+        gc.collect()
+
+    def test_device_inequality_rows(self):
+        from horizon.solvers import Solver
+        from horizon.examples.native.reaching_scene import ENV_MARGIN
+        robot, c = self.robot, self.context
+        problem, q, v = self._reach()
+        rows = robot.raw.deviceCollisionConstraint(spheres=c["upper"].native, pairs=[], grid=c["sdf"])
+        problem.device_inequality("clearance", rows, ENV_MARGIN, robot=robot, q=q, nodes=range(1, 9),
+                                  enforce="soft", weight=100.)
+        with self.assertRaisesRegex(ValueError, "needs ilqr.step_solver = 'hpipm'"):
+            Solver.make_solver("ilqr", problem, {"ilqr.print_level": 0})
+        with self.assertRaisesRegex(ValueError, "IPOPT does not take device rows"):
+            Solver.make_solver("ipopt", problem, {"ipopt.print_level": 0, "print_time": 0})
+        solver = Solver.make_solver("ilqr", problem, {"ilqr.print_level": 0, "ilqr.max_iter": 100},
+                                    preset="hpipm")
+        self.assertTrue(solver.solve())
+        self.assertIn("device ineq clearance", solver.summary())
+        del solver, problem, q, v, rows
+        gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
