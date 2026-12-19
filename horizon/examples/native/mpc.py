@@ -27,6 +27,9 @@ def add_options(parser, track_weight=30., posture_weight=.3):
                         help="speed limit [m/s] of the interactive target following the gizmo")
     parser.add_argument("--target-acceleration", type=float, default=.5,
                         help="acceleration limit [m/s^2] of the interactive target")
+    parser.add_argument("--target-max-lag", type=float, default=.1,
+                        help="anti-windup: the interactive target chases the gizmo only within this "
+                             "distance [m] of the tool (0: off)")
     parser.add_argument("--settle", type=float, default=2.,
                         help="seconds excluded from the tracking error (blend onto the circle)")
 
@@ -51,46 +54,34 @@ class TargetReference:
     problem that changes smoothly, and the robot cannot react to a step in
     target velocity without large inertial forces: the target starts at the
     tool and approaches the gizmo with bounded speed and acceleration, braking
-    to stop on it. The horizon previews that approach for the current gizmo.
+    to land on it (horizon.reference). The horizon previews that approach for
+    the current gizmo. The gizmo is chased only within --target-max-lag of the
+    tool, so the target waits for a tool that cannot follow (anti-windup).
     """
 
     # The circle (and the gizmo's start) relative to the initial tool position.
     CENTER = np.array([.3, 0., -.3])
 
     def __init__(self, tool0, nodes, dt, options, viewer=None):
+        from horizon import reference
         self.home = np.asarray(tool0, float) + self.CENTER
         self._circle = circle_reference(tool0, self.home, .15, 4., 2.)
         self._nodes, self._dt = nodes, dt
-        self._speed, self._acceleration = options.target_speed, options.target_acceleration
-        self._viewer = viewer if options.interactive else None
-        self._position, self._velocity = np.asarray(tool0, float).copy(), np.zeros(3)
+        self._reference = None
+        if options.interactive and viewer is not None:
+            self._reference = reference.Reference(
+                lambda t: viewer.gizmo_position(), dt=dt, start=tool0,
+                speed=options.target_speed, acceleration=options.target_acceleration,
+                max_lag=options.target_max_lag or None)
 
-    def _step(self, position, velocity, goal):
-        gap = goal - position
-        distance = np.linalg.norm(gap)
-        # Cruise at the speed limit, but slow enough to stop at the goal.
-        speed = min(self._speed, np.sqrt(2*self._acceleration*distance))
-        desired = gap*(speed/distance) if distance > 1e-9 else np.zeros(3)
-        change = desired - velocity
-        limit = self._acceleration*self._dt
-        if np.linalg.norm(change) > limit:
-            change *= limit/np.linalg.norm(change)
-        velocity = velocity + change
-        return position + self._dt*velocity, velocity
-
-    def __call__(self, t):
-        steps = np.arange(self._nodes + 1)
-        if self._viewer is None:
-            return np.stack([self._circle(t + k*self._dt) for k in steps], axis=1)
-        goal = self._viewer.gizmo_position()
-        path = [self._position]
-        position, velocity = self._position, self._velocity
-        for _ in range(self._nodes):
-            position, velocity = self._step(position, velocity, goal)
-            path.append(position)
-            if len(path) == 2:
-                self._position, self._velocity = position, velocity
-        return np.stack(path, axis=1)
+    def __call__(self, t, tool=None):
+        """Targets for nodes 0..N at time t; tool: the measured tool position,
+        for anti-windup."""
+        if self._reference is None:
+            return np.stack([self._circle(t + k*self._dt) for k in range(self._nodes + 1)], axis=1)
+        positions, _ = self._reference.preview(self._nodes)
+        self._reference.step(actual=tool)
+        return positions
 
 
 class LiveViewer:

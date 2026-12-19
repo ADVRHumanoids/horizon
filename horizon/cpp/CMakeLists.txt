@@ -87,6 +87,7 @@ target_include_directories(horizon PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOUR
 add_library(ilqr STATIC
     src/ilqr.cpp
     src/ilqr_options.cpp
+    src/reference.cpp
     src/ilqr_kkt_solver.cpp
     src/ilqr_forward_pass.cpp
     src/ilqr_backward_pass.cpp
@@ -207,7 +208,7 @@ if(HORIZON_BUILD_PYTHON)
 set(PYBIND11_PYTHON_VERSION 3)
 find_package(pybind11 REQUIRED)
 
-pybind11_add_module(pyilqr src/pyilqr.cpp src/pyilqr_functions.cpp src/pyilqr_collision.cpp)
+pybind11_add_module(pyilqr src/pyilqr.cpp src/pyilqr_functions.cpp src/pyilqr_collision.cpp src/pyilqr_reference.cpp)
 if(HORIZON_WITH_PINOCCHIO)
     target_sources(pyilqr PRIVATE src/pyilqr_pinocchio.cpp)
 endif()
@@ -228,7 +229,7 @@ if(BUILD_TESTING)
     add_test(NAME pythonIlqrInterop COMMAND ${CMAKE_COMMAND} -E env
         "HORIZON_PYILQR_EXTENSION=$<TARGET_FILE:pyilqr>"
         "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1" "MPLBACKEND=Agg"
-        "${horizon_test_python}" -m unittest horizon.tests.test_ilqr_python_interop horizon.tests.test_ilqr_initial_state_qp horizon.tests.test_ocp_qp_hpipm horizon.tests.test_ilqr_hpipm_step horizon.tests.test_device_collision_rows horizon.tests.test_reaching_dataset horizon.tests.test_native_model horizon.tests.test_native_frame_kinematics horizon.tests.test_native_robot horizon.tests.test_native_problem horizon.tests.test_collision_helpers horizon.tests.test_user_api -v)
+        "${horizon_test_python}" -m unittest horizon.tests.test_ilqr_python_interop horizon.tests.test_ilqr_initial_state_qp horizon.tests.test_ocp_qp_hpipm horizon.tests.test_ilqr_hpipm_step horizon.tests.test_device_collision_rows horizon.tests.test_reaching_dataset horizon.tests.test_native_model horizon.tests.test_native_frame_kinematics horizon.tests.test_native_robot horizon.tests.test_native_problem horizon.tests.test_collision_helpers horizon.tests.test_user_api horizon.tests.test_reference -v)
     set_tests_properties(pythonIlqrInterop PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." LABELS "python;ilqr" TIMEOUT 300)
 endif()

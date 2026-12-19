@@ -130,7 +130,7 @@ def run(options):
             q.setInitialGuess(np.column_stack((state, qs[:, 2:], qs[:, -1])))
             v.setInitialGuess(np.column_stack((vs[:, 1:], vs[:, -1])))
             problem.setInitialState(state)
-            targets = horizon_targets(t)
+            targets = horizon_targets(t, tool(state))
             target.assign(targets)
 
             tick = time.perf_counter()

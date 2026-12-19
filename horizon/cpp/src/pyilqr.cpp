@@ -7,6 +7,7 @@
 
 void bindIlqrFunctions(py::module_ &m);
 void bindIlqrCollision(py::module_ &m);
+void bindReference(py::module_ &m);
 #ifdef HORIZON_WITH_PINOCCHIO
 void bindIlqrPinocchio(py::module_ &m);
 #endif
@@ -108,6 +109,7 @@ PYBIND11_MODULE(pyilqr, m)
           "QP backends for ilqr.initial_state_qp compiled into this module");
     bindOcpQp(m);
     bindIlqrFunctions(m);
+    bindReference(m);
     bindIlqrCollision(m);
 #ifdef HORIZON_WITH_PINOCCHIO
     bindIlqrPinocchio(m);

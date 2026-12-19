@@ -398,6 +398,21 @@ class LiveView(RobotScene):
         time.sleep(max(0., started + t - time.monotonic()))
 
 
+class GizmoSource:
+    """A gizmo as a horizon.reference source: its position, and with
+    rotations=True its (position, quaternion (x, y, z, w))."""
+
+    def __init__(self, gizmo, rotations=False):
+        self.gizmo, self.rotations = gizmo, rotations
+
+    def __call__(self, t=None):
+        position = np.array(self.gizmo.position, float)  # a copy: Viser updates in place
+        if not self.rotations:
+            return position
+        w, x, y, z = np.asarray(self.gizmo.wxyz, float)
+        return position, np.array([x, y, z, w])
+
+
 def live(robot, q0, **scene_options):
     """A non-blocking LiveView showing q0."""
     return LiveView(robot, **scene_options).show(q0)

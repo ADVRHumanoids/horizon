@@ -196,6 +196,54 @@ When the optional viewer dependencies are present at CMake configure time,
 `ctest --test-dir build -L visualization --output-on-failure` runs short,
 headless smoke tests for every enabled Python lesson.
 
+## Online references (gizmos, teleoperation)
+
+A target that jumps (a dragged gizmo, a new waypoint) asks a controller for
+unbounded forces, and an RTI step only tracks a problem close to the previous
+one. `horizon.reference` filters a raw goal into a pose reference with
+bounded linear and angular speed and acceleration; the generator is C++
+(`horizon/reference.h`, `horizon::reference::PoseGenerator`) and runs in a
+few microseconds per tick:
+
+```python
+from horizon import reference, viz
+
+gizmo = scene.gizmo("goal", at=tool0, rotations=True)
+ref = reference.Reference(viz.GizmoSource(gizmo, rotations=True), dt=dt, start=(tool0, quat0),
+                          speed=.3, acceleration=.5, angular_speed=1., angular_acceleration=2.,
+                          workspace=reference.Ball(shoulder, .9), max_lag=.1, max_angle=.5)
+positions, quaternions = ref.preview(n)   # nodes 0..n (3 x n+1, 4 x n+1): the horizon's targets
+ref.step(actual=(tool, tool_quat))        # once per tick, with the measured tool pose
+```
+
+- It lands on a static goal exactly, without overshoot: from each speed it
+  brakes along the discrete stopping curve. Orientation moves along the
+  shortest rotation (quaternions are (x, y, z, w), as in `framePose`).
+- `preview(n)` previews the next nodes without moving: column 1 is what the
+  next `step()` returns, so a warm-started RTI sees a continuous problem. A
+  gizmo is assumed to stay put; a `reference.TimedSource(f)` (a function of
+  time) is previewed along its future.
+- `workspace` clamps the goal (`Ball`, `Box`, or any point -> point function).
+- `max_lag` / `max_angle` (anti-windup) chase the goal only within that
+  distance of the actual tool pose, so a target the robot cannot reach does
+  not run ahead of it. The reference still obeys its limits.
+- A moving goal is chased as if it would stop: at speed v the reference
+  trails it by about v^2 / (2 a).
+
+Lessons 12–13 (`--interactive`, with `--target-speed`, `--target-acceleration`
+and `--target-max-lag`, default 0.1 m) and `interactive_ik.py` (`--speed`,
+`--acceleration`, `--max-lag`) use it for their gizmo. With a gizmo dragged
+out of reach for 4 s and back, the 0.1 m anti-windup brings lesson 13's tool
+home 3 s later within 5 cm (0.55 m away without it). In C++:
+
+```cpp
+horizon::reference::PoseGenerator ref({.3, .5, 1., 2.}, dt);
+ref.reset(tool, tool_q);
+goal = clampToBall(goal, tool, .1);  goal_q = clampRotation(goal_q, tool_q, .5);
+ref.preview(goal, goal_q, n, positions, quaternions);
+ref.step(goal, goal_q);
+```
+
 ## Reaching datasets
 
 `reaching_dataset.py` generates reaching cases for the single-node IK

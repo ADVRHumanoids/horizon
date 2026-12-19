@@ -35,6 +35,7 @@ import time
 
 import numpy as np
 
+from horizon import reference
 from horizon.examples.native.reaching_scene import CASES, FEET, URDF, obstacle_meshes
 from horizon.examples.native.single_node_ik import REACHED, SingleNodeIK, feasible
 
@@ -80,6 +81,8 @@ class App:
             self.iterations = gui.add_slider("Iterations per tick", min=1, max=10, step=1,
                                              initial_value=args.iterations)
             self.speed = gui.add_slider("Target speed [m/s]", min=.05, max=2., step=.05, initial_value=args.speed)
+            self.acceleration = gui.add_slider("Target acceleration [m/s²]", min=.1, max=10., step=.1,
+                                               initial_value=args.acceleration)
             self.velocity_limit = gui.add_slider("Velocity limit [rad/s]", min=.05, max=5., step=.05,
                                                  initial_value=args.velocity_limit,
                                                  hint="Joint velocity bound of velocity control (hard with a "
@@ -194,7 +197,7 @@ class App:
         self.commanded = self.ik.tool(self.q)
         # Warm up on the start pose (the first solve pays for allocations).
         self.q, _ = self.ik.solve(self.q, self.commanded, max_iterations=30)
-        self.commanded = self.ik.tool(self.q)
+        self._place(self.ik.tool(self.q))
         self.gizmo.position = tuple(self.commanded)
         self.ticks, self.times, self.qp_failures, self.velocities = 0, [], 0, []
         for handle in self.paths:
@@ -211,7 +214,8 @@ class App:
         q, best, totals, attempts = self.ik.solve_with_restarts(
             self.q, target, int(self.restarts.value), self.rng, max_iterations=int(self.max_iterations.value),
             record=True)
-        self.q, self.commanded = q, target
+        self.q = q
+        self._place(target)
         history = best.pop("history")
         self.last_solve = dict(history=history, best=best)
         self.solve_note = (f"**last solve** {'feasible' if best['success'] else 'NOT feasible'}, "
@@ -252,13 +256,23 @@ class App:
         self.frames.append((self.q, None, None))  # the final result
         self.frame = 0.
 
+    def _place(self, position):
+        """Put the commanded target at a position, at rest."""
+        self.commanded = np.asarray(position, float).copy()
+        if getattr(self, "reference", None) is None:
+            self.reference = reference.Reference(
+                lambda t: np.array(self.gizmo.position, float), dt=self.args.dt, start=self.commanded,
+                speed=self.speed.value, acceleration=self.acceleration.value, max_lag=self.args.max_lag)
+        else:
+            self.reference.reset(self.commanded)
+
     def set_mode(self):
         online = self.online.value
-        for control in (self.iterations, self.speed):
+        for control in (self.iterations, self.speed, self.acceleration):
             control.disabled = not online
         self.commanded_marker.visible = online
         # Going online, start from rest: the commanded target leaves the tool.
-        self.commanded = self.ik.tool(self.q)
+        self._place(self.ik.tool(self.q))
 
     # ------------------------------------------------------------ the loop ---
     def run(self):
@@ -310,14 +324,11 @@ class App:
                 continue
 
             if self.online.value:
-                # The commanded target moves towards the gizmo at bounded speed:
-                # one RTI iteration per tick only tracks a target close to the
-                # previous one.
-                goal = np.array(self.gizmo.position, float)  # a copy: Viser updates its array in place
-                step = goal - self.commanded
-                distance = np.linalg.norm(step)
-                limit = self.speed.value*dt
-                self.commanded = goal if distance <= limit else self.commanded + step*limit/distance
+                # The commanded target moves towards the gizmo with bounded
+                # speed and acceleration (horizon.reference): one RTI iteration
+                # per tick only tracks a target close to the previous one.
+                self.reference.set_limits(speed=self.speed.value, acceleration=self.acceleration.value)
+                self.commanded, _ = self.reference.step(actual=self.ik.tool(self.q))
                 previous = self.q
                 self.q, info = self.ik.solve(self.q, self.commanded, max_iterations=int(self.iterations.value))
                 step = np.asarray(self.ik.robot.difference(previous, self.q)).ravel()[6:]
@@ -389,6 +400,9 @@ def main():
     parser.add_argument("--velocity-limit", type=float, default=1., help="joint velocity limit [rad/s]")
     parser.add_argument("--iterations", type=int, default=1, help="iLQR iterations per tick")
     parser.add_argument("--speed", type=float, default=.3, help="max speed of the commanded target [m/s]")
+    parser.add_argument("--acceleration", type=float, default=2., help="max acceleration of the commanded target [m/s^2]")
+    parser.add_argument("--max-lag", type=float, default=None,
+                        help="anti-windup: chase the gizmo only within this distance [m] of the tool")
     parser.add_argument("--damping", type=float, default=.3, help="weight of the step from the previous q")
     parser.add_argument("--dt", type=float, default=.01, help="control period [s]")
     parser.add_argument("--hxx-reg", type=float, default=0., help="initial floor of the state regularization")

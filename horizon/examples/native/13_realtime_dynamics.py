@@ -244,7 +244,7 @@ def run(options):
             a.setInitialGuess(shift(s["a"]))
             f.setInitialGuess(shift(s["f"]))
             problem.setInitialState(np.r_[position, velocity])
-            targets = horizon_targets(t)
+            targets = horizon_targets(t, tool(position))
             target.assign(targets)
             reference.assign(posture_reference(robot, q0, weights, plan))
 
