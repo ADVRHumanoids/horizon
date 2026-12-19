@@ -59,7 +59,9 @@ class SingleNodeIK:
     link pair for the self pairs, one per sphere for the environment) and the CoM margin
     are inequality constraints of the initial-state QP, which needs a backend.
 
-    control "position": q is the free initial state (above). "velocity": q0 is
+    control "position": q is the free initial state (above), with the exact
+    Hessian of the target residual (options may set
+    "ilqr.exact_residual_hessian" to False for Gauss-Newton). "velocity": q0 is
     fixed to the current configuration, the input is the velocity v (bounded
     by velocity_limit on the joints), q1 = q0 (+) v dt and the terms are on
     node 1; "hard" also makes the joint limits node-1 inequalities. The QP is
@@ -71,7 +73,7 @@ class SingleNodeIK:
 
     def __init__(self, case, *, iterations=30, options=None, damping=DAMPING_WEIGHT,
                  posture=POSTURE_WEIGHT, formulation="soft", control="position", dt=.01,
-                 velocity_limit=VELOCITY_LIMIT, pose=False):
+                 velocity_limit=VELOCITY_LIMIT, pose=False, smoothing=0., error_damping=0.):
         if formulation == "hard" and (options or {}).get("ilqr.initial_state_qp", "none") == "none":
             raise ValueError("formulation 'hard' needs ilqr.initial_state_qp")
         from horizon.problem import Problem
@@ -131,8 +133,19 @@ class SingleNodeIK:
             problem.createResidual("damping", damping*effort*robot.difference(self.previous, q), nodes=[0])
             problem.createIntermediateResidual("u", 1e-3*u)
         else:
-            # the same cost: q1 - q0 = v dt, and q0 is the previous configuration
-            problem.createIntermediateResidual("damping", damping*effort*dt*u)
+            # the same cost: q1 - q0 = v dt, and q0 is the previous configuration.
+            # error_damping c: the weight is sqrt(damping^2 + c |e|^2), e the tool
+            # error at q0 (set by solve()): heavy only far from the target.
+            self.damping, self.error_damping = damping, error_damping
+            self.damping_weight = problem.createParameter("damping_weight", 1)
+            self.damping_weight.assign([damping])
+            problem.createIntermediateResidual("damping", self.damping_weight*effort*dt*u)
+            # smoothing: the change of velocity from the previous tick
+            self.smoothing = smoothing
+            self.v_previous = problem.createParameter("v_previous", robot.nv)
+            self.v_previous.assign(np.zeros(robot.nv))
+            if smoothing > 0:
+                problem.createIntermediateResidual("smoothing", smoothing*dt*(u - self.v_previous))
         weights = np.full(robot.nv, posture)
         weights[:6] = 0.
         problem.createResidual("posture", weights*robot.difference(q0, q), nodes=[node])
@@ -149,8 +162,13 @@ class SingleNodeIK:
         self.batched = _collision_terms(problem, robot, q, "ilqr", formulation, scene["full"], scene["upper"],
                                         scene["pairs"], scene["sdf"], 1, nodes=[node])
 
-        opts = {**ILQR_BASE, "ilqr.max_iter": iterations, "ilqr.n_threads": 1, "ilqr.huu_reg": 1e-6,
-                **(options or {})}
+        opts = {**ILQR_BASE, "ilqr.max_iter": iterations, "ilqr.n_threads": 1, "ilqr.huu_reg": 1e-6}
+        if control == "position":
+            # Exact Hessian of the target residual: Gauss-Newton misses its
+            # curvature, large at an unreachable target (straight arm), where
+            # one iteration per tick then zigzags across the reach boundary.
+            opts["ilqr.exact_residual_hessian"] = "target"
+        opts.update(options or {})
         self.solver = solver = Solver.make_solver(type="ilqr", prb=problem, opts=opts)
         solver.set_iteration_callback(lambda _: True)
         for name, cost in self.batched.items():
@@ -234,6 +252,10 @@ class SingleNodeIK:
             # one step from the current configuration: q0 = q_start, fixed
             self.q.setBounds(q_start, q_start, nodes=0)
             self.v.setInitialGuess(np.zeros(self.robot.nv))
+            if self.error_damping > 0:
+                tool = np.asarray(self.tool(q_start)).ravel()[:3]
+                error = np.linalg.norm(tool - np.asarray(target, float)[:3])
+                self.damping_weight.assign([np.sqrt(self.damping**2 + self.error_damping*error**2)])
         self.previous.assign(q_start if previous is None else previous)
         self.target.assign(np.asarray(target, float))
         if max_iterations is not None:
@@ -246,6 +268,8 @@ class SingleNodeIK:
             converged, error = False, f"{type(exception).__name__}: {exception}"
         elapsed = time.perf_counter() - started
         q = np.asarray(self.solver.ilqr.getStateTrajectory())[:, self.node].copy()
+        if self.control == "velocity":
+            self.v_previous.assign(np.asarray(self.solver.ilqr.getInputTrajectory())[:, 0].copy())
         qp = self.solver.ilqr.getInitialStateQpInfo()
         extra = {}
         if record:
@@ -325,14 +349,15 @@ def offline(case_name, options, iterations=30, visualize=False, formulation="sof
 # ----------------------------------------------------------------- online ---
 def online(case_name, options, duration=6., dt=.02, speed=.3, iterations_per_tick=1, damping=.3,
            visualize=False, formulation="soft", control="position", velocity_limit=VELOCITY_LIMIT, case=None,
-           pose=False):
+           pose=False, smoothing=0., error_damping=0.):
     """Closed-loop IK. The target leaves the tool at `speed` [m/s] along the
     straight line to the case's target; the controller never plans around an
     obstacle on that line, only reacts to it. control "velocity": each tick is
     one velocity-IK step of length dt (see SingleNodeIK)."""
     case = CASES[case_name] if case is None else case
     ik = SingleNodeIK(case, iterations=iterations_per_tick, options=options, damping=damping,
-                      formulation=formulation, control=control, dt=dt, velocity_limit=velocity_limit, pose=pose)
+                      formulation=formulation, control=control, dt=dt, velocity_limit=velocity_limit, pose=pose,
+                      smoothing=smoothing, error_damping=error_damping)
     q = ik.scene["q0"].copy()
     goal = target_vector(case, pose)
     start = np.asarray(ik.robot.framePose(TOOL, q)).ravel()[:goal.size]  # position (and orientation)
