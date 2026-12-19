@@ -392,7 +392,8 @@ TEST(FrameKinematics, PoseErrorWeightedTangentHessianMatchesFiniteDifferences)
     Vector target(7);
     pose.evaluate(robot.q, target);
     const Eigen::Quaterniond actual(target[6], target[3], target[4], target[5]);
-    for (double angle : {0., .7, 2.5})
+    // the series branch of the log curvature is below .2 rad
+    for (double angle : {0., 1e-3, .19, .21, .7, 2.5, 3.})
     {
         Vector z(robot.model->nq + 7);
         z << robot.q, target;
@@ -405,9 +406,12 @@ TEST(FrameKinematics, PoseErrorWeightedTangentHessianMatchesFiniteDifferences)
              {Vector(Vector::LinSpaced(6, -.7, 1.1)),
               Vector((Vector(6) << 0, 0, 0, .4, -1.2, .8).finished())})
         {
-            Matrix hess(nt, nt), numerical(nt, nt);
+            Matrix hess(nt, nt), numerical(nt, nt), coarse(nt, nt);
             error.weightedTangentHessian(z, w, hess);
-            const double h = 1e-4;
+            // log3 loses accuracy near pi, which second differences amplify
+            // by 1 / h^2: take a larger step there (Richardson below removes
+            // the truncation error)
+            double h = angle > 2 ? 4e-3 : 2e-4;
             Vector delta(nt), y(z.size()), value(6);
             auto f = [&](int i, double si, int j, double sj)
             {
@@ -421,19 +425,26 @@ TEST(FrameKinematics, PoseErrorWeightedTangentHessianMatchesFiniteDifferences)
                 return w.dot(value);
             };
             const double f0 = f(-1, 0, -1, 0);
-            for (int i = 0; i < nt; ++i)
+            // second differences at h and h / 2, Richardson-extrapolated
+            // (the O(h^2) error is large near pi)
+            for (Matrix *out : {&coarse, &numerical})
             {
-                numerical(i, i) =
-                    (f(i, 1, -1, 0) - 2 * f0 + f(i, -1, -1, 0)) / (h * h);
-                for (int j = 0; j < i; ++j)
+                for (int i = 0; i < nt; ++i)
                 {
-                    numerical(i, j) = numerical(j, i) =
-                        (f(i, 1, j, 1) - f(i, 1, j, -1) - f(i, -1, j, 1) +
-                         f(i, -1, j, -1)) /
-                        (4 * h * h);
+                    (*out)(i, i) =
+                        (f(i, 1, -1, 0) - 2 * f0 + f(i, -1, -1, 0)) / (h * h);
+                    for (int j = 0; j < i; ++j)
+                    {
+                        (*out)(i, j) = (*out)(j, i) =
+                            (f(i, 1, j, 1) - f(i, 1, j, -1) - f(i, -1, j, 1) +
+                             f(i, -1, j, -1)) /
+                            (4 * h * h);
+                    }
                 }
+                h /= 2;
             }
-            EXPECT_LT((hess - numerical).norm(), 2e-6 * (1 + numerical.norm()))
+            numerical = (4 * numerical - coarse) / 3;
+            EXPECT_LT((hess - numerical).norm(), 2e-7 * (1 + numerical.norm()))
                 << "angle " << angle << "\n"
                 << (hess - numerical).cwiseAbs().maxCoeff();
             EXPECT_GT(hess.norm(), .1);

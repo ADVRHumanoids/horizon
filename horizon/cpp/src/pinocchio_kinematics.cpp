@@ -922,6 +922,86 @@ Eigen::Quaterniond targetQuaternion(ilqr::Input target)
     quat.normalize();
     return quat;
 }
+
+// Error log(E) with E = R_t(c)' R exp(xi), at xi = 0, c the target
+// quaternion coordinates (xyzw, any nonzero norm). Writes the 7x7 Hessian of
+// weight' log(E) in (xi, c) and returns its xi-gradient Jlog(E)' weight.
+//
+// Every perturbation is a right perturbation x of E0 = R_t' R:
+//  - xi: x = xi exactly;
+//  - c: R_t(c) = R_t exp(eta), so E = E0 exp(a) exp(xi), a = -E0' eta,
+//    x = a + xi + 1/2 a x xi + O(3) (Baker-Campbell-Hausdorff); with
+//    p = u0* (x) c (u0 = c0 / |c0|), eta = 2 atan2(|v_p|, w_p) v_p / |v_p|
+//    = 2 v_p / w_p + O(3), v_p = V dc, w_p = |c0| + u0' dc.
+// The log itself: grad_x weight' log(E0 exp x) = Jr(x)' h(log(E0 exp x)),
+// h(e) = Jlog' weight = a weight - 1/2 e x weight + b e (e' weight), with
+// a = (t/2) cot(t/2), b = (1 - a) / t^2, t = |e|; so at x = 0
+//   H_x = -1/2 [h]x + (dh/de) Jlog(E0).
+Eigen::Vector3d logCurvature(ilqr::Input quaternion,
+                             const Eigen::Matrix3d &rotation,
+                             const Eigen::Vector3d &weight,
+                             Eigen::Matrix<double, 7, 7> &hessian)
+{
+    Eigen::Quaterniond orientation;
+    orientation.coeffs() = quaternion;
+    const double norm = orientation.norm();
+    orientation.normalize();
+    const Eigen::Matrix3d error =
+        orientation.toRotationMatrix().transpose() * rotation;
+    double t = 0;
+    const Eigen::Vector3d e = pinocchio::log3(error, t);
+
+    // a, b and (da/dt)/t, (db/dt)/t; series below .2 (no cancellation)
+    double a, b, da, db;
+    const double t2 = t * t;
+    if (t < .2)
+    {
+        a = 1 - t2 * (1. / 12 + t2 * (1. / 720 + t2 * (1. / 30240 + t2 / 1209600)));
+        b = 1. / 12 + t2 * (1. / 720 + t2 * (1. / 30240 + t2 * (1. / 1209600 + t2 / 47900160)));
+        da = -(1. / 6 + t2 * (1. / 180 + t2 * (1. / 5040 + t2 / 151200)));
+        db = 1. / 360 + t2 * (1. / 7560 + t2 * (1. / 201600 + t2 / 5987520));
+    }
+    else
+    {
+        const double half = .5 * t, s = std::sin(half);
+        a = half * std::cos(half) / s;
+        b = (1 - a) / t2;
+        da = (.5 * std::cos(half) / s - .25 * t / (s * s)) / t;
+        db = -(da + 2 * b) / t2;
+    }
+    const Eigen::Matrix3d jlog = a * Eigen::Matrix3d::Identity() +
+        .5 * pinocchio::skew(e) + b * e * e.transpose();
+    const Eigen::Vector3d u = jlog.transpose() * weight;
+    const double ew = e.dot(weight);
+    Eigen::Matrix3d dh = da * weight * e.transpose() +
+        .5 * pinocchio::skew(weight) +
+        b * (ew * Eigen::Matrix3d::Identity() + e * weight.transpose()) +
+        db * ew * e * e.transpose();
+    const Eigen::Matrix3d hx = -.5 * pinocchio::skew(u) + dh * jlog;
+
+    // target: d eta / dc = 2 V / |c|, V = [w I - [v]x, -v] of u0
+    Eigen::Matrix<double, 3, 4> V;
+    V.leftCols<3>() = orientation.w() * Eigen::Matrix3d::Identity() -
+        pinocchio::skew(orientation.vec());
+    V.rightCols<1>() = -orientation.vec();
+    const Eigen::Matrix<double, 3, 4> A = -error.transpose() * (2. / norm) * V;
+    Eigen::Matrix<double, 3, 7> X;
+    X.leftCols<3>().setIdentity();
+    X.rightCols<4>() = A;
+    hessian.noalias() = X.transpose() * hx * X;
+    // 1/2 a x xi: d2 (u' x) / dc_i dxi_j = 1/2 (u x A_i)_j
+    const Eigen::Matrix<double, 3, 4> mixed = .5 * pinocchio::skew(u) * A;
+    hessian.topRightCorner<3, 4>() += mixed;
+    hessian.bottomLeftCorner<4, 3>() += mixed.transpose();
+    // second order of eta: sum_k s_k d2 eta_k, s = -E0 u
+    const Eigen::Vector4d vs = V.transpose() * (-error * u);
+    hessian.bottomRightCorner<4, 4>() -=
+        2. / (norm * norm) *
+        (vs * orientation.coeffs().transpose() +
+         orientation.coeffs() * vs.transpose());
+    hessian = (.5 * (hessian + hessian.transpose())).eval();
+    return u;
+}
 } // namespace
 
 PinocchioFramePoseError::PinocchioFramePoseError(
@@ -1000,44 +1080,11 @@ void PinocchioFramePoseError::tangentWeightedHessian(ilqr::Input z,
     {
         return;
     }
-    // Gradient of weight' log(R_t(c)' R exp(xi)) in (xi, c), c the target
-    // quaternion coordinates (xyzw, normalized inside), as tangentJacobian.
-    auto gradient = [&](const Eigen::Matrix<double, 7, 1> &y)
-    {
-        Eigen::Quaterniond orientation;
-        orientation.coeffs() = y.tail<4>();
-        const double norm = orientation.norm();
-        orientation.normalize();
-        const Eigen::Matrix3d error = orientation.toRotationMatrix().transpose() *
-            rotation * pinocchio::exp3(Eigen::Vector3d(y.head<3>()));
-        Eigen::Matrix3d log_jacobian, exp_jacobian;
-        pinocchio::Jlog3(error, log_jacobian);
-        pinocchio::Jexp3(Eigen::Vector3d(y.head<3>()), exp_jacobian);
-        Eigen::Matrix<double, 3, 4> projection;
-        projection.leftCols<3>() = orientation.w() * Eigen::Matrix3d::Identity() -
-            pinocchio::skew(orientation.vec());
-        projection.rightCols<1>() = -orientation.vec();
-        projection *= 2. / norm;
-        const Eigen::Vector3d u = log_jacobian.transpose() * weight;
-        Eigen::Matrix<double, 7, 1> g;
-        g.head<3>() = exp_jacobian.transpose() * u;
-        g.tail<4>() = -(error.transpose() * projection).transpose() * u;
-        return g;
-    };
-    Eigen::Matrix<double, 7, 1> y;
-    y.head<3>().setZero();
-    y.tail<4>() = target.tail<4>();
-    const auto g0 = gradient(y);
+    // Curvature of weight' log(R_t(c)' R exp(xi)) in (xi, c), c the target
+    // quaternion coordinates (xyzw, normalized inside), at xi = 0.
     Eigen::Matrix<double, 7, 7> curvature;
-    for (int k = 0; k < 7; ++k)
-    {
-        const double h = 1e-5 * (k < 3 ? 1. : std::max(1., std::abs(y[k])));
-        Eigen::Matrix<double, 7, 1> plus = y, minus = y;
-        plus[k] += h;
-        minus[k] -= h;
-        curvature.col(k) = (gradient(plus) - gradient(minus)) / (2 * h);
-    }
-    curvature = (.5 * (curvature + curvature.transpose())).eval();
+    const Eigen::Vector3d first =
+        logCurvature(target.tail<4>(), rotation, weight, curvature);
 
     // xi = Phi delta + 1/2 sum_{a<b} (phi_a x phi_b) delta_a delta_b, phi the
     // body angular Jacobian columns, a in a strict ancestor joint of b (one
@@ -1051,16 +1098,22 @@ void PinocchioFramePoseError::tangentWeightedHessian(ilqr::Input z,
     const auto &rows = data.supports_fromRow[model.joints[joint].idx_v() +
                                              model.joints[joint].nv() - 1];
     const int n = rows.size();
-    Eigen::Matrix3Xd phi(3, n);
+    auto &phi = _phi;
+    phi.resize(3, n);
     for (int a = 0; a < n; ++a)
     {
-        phi.col(a) = rotation.transpose() * data.J.col(rows[a]).tail<3>();
+        phi.col(a).noalias() =
+            rotation.transpose() * data.J.col(rows[a]).tail<3>();
     }
-    const Eigen::Vector3d first = g0.head<3>();
-    const Eigen::MatrixXd quadratic =
-        phi.transpose() * curvature.topLeftCorner<3, 3>() * phi;
-    const Eigen::MatrixXd mixed =
-        phi.transpose() * curvature.topRightCorner<3, 4>();
+    auto &product = _product;
+    product.resize(3, n);
+    product.noalias() = curvature.topLeftCorner<3, 3>() * phi;
+    auto &quadratic = _quadratic;
+    quadratic.resize(n, n);
+    quadratic.noalias() = phi.transpose() * product;
+    auto &mixed = _mixed;
+    mixed.resize(n, 4);
+    mixed.noalias() = phi.transpose() * curvature.topRightCorner<3, 4>();
     for (int b = 0; b < n; ++b)
     {
         const int jb = data.start_idx_v_fromRow[rows[b]];
