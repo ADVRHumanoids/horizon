@@ -232,10 +232,26 @@ class PinocchioFramePoseError final : public PinocchioFrameFunction
         std::string frame,
         std::shared_ptr<PinocchioModelWorkspace> workspace = {});
     std::unique_ptr<ilqr::Function> clone() const override;
+    /** The same joint condition as PinocchioFramePositions. */
+    bool hasHessian() const override
+    {
+        return _exact_hessian;
+    }
 
   private:
     void evaluateImpl(ilqr::Input z, ilqr::VectorOutput out) override;
     void tangentJacobian(ilqr::Input z, ilqr::MatrixOutput jac) override;
+    /** Exact in the configuration chain: the position part as
+     * PinocchioFramePositions; the orientation part composes the body
+     * perturbation xi = Phi delta + 1/2 sum_{a<b} (phi_a x phi_b) delta_a
+     * delta_b (product of exponentials, root to tip) with the curvature of
+     * log(R_target' R exp(xi)) in (xi, target quaternion), which is taken by
+     * central differences of its analytical gradient (3x3 operations only,
+     * no kinematics). */
+    void tangentWeightedHessian(ilqr::Input z, ilqr::Input w,
+                                ilqr::MatrixOutput hess) override;
+    bool _exact_hessian;
+    std::vector<Eigen::Vector3d> _omega, _point_jacobian;
 };
 } // namespace horizon::kinematics
 #endif

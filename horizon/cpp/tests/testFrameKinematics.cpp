@@ -382,6 +382,65 @@ TEST(FrameKinematics, PositionsWeightedTangentHessianMatchesFiniteDifferences)
     EXPECT_GT(hess.norm(), .1);
 }
 
+TEST(FrameKinematics, PoseErrorWeightedTangentHessianMatchesFiniteDifferences)
+{
+    Robot robot;
+    PinocchioFramePose pose(robot.model, robot.space, "tool");
+    PinocchioFramePoseError error(robot.model, robot.space, "tool");
+    ASSERT_TRUE(error.hasHessian());
+    const int nt = robot.model->nv + 7;
+    Vector target(7);
+    pose.evaluate(robot.q, target);
+    const Eigen::Quaterniond actual(target[6], target[3], target[4], target[5]);
+    for (double angle : {0., .7, 2.5})
+    {
+        Vector z(robot.model->nq + 7);
+        z << robot.q, target;
+        const Eigen::Quaterniond desired = actual *
+            Eigen::Quaterniond(
+                Eigen::AngleAxisd(angle, Eigen::Vector3d(1, -2, 3).normalized()));
+        z.tail<4>() = 1.3 * desired.coeffs();
+        z.segment<3>(robot.model->nq) += Eigen::Vector3d(.02, -.03, .01);
+        for (const Vector &w :
+             {Vector(Vector::LinSpaced(6, -.7, 1.1)),
+              Vector((Vector(6) << 0, 0, 0, .4, -1.2, .8).finished())})
+        {
+            Matrix hess(nt, nt), numerical(nt, nt);
+            error.weightedTangentHessian(z, w, hess);
+            const double h = 1e-4;
+            Vector delta(nt), y(z.size()), value(6);
+            auto f = [&](int i, double si, int j, double sj)
+            {
+                delta.setZero();
+                if (i >= 0)
+                    delta[i] += si * h;
+                if (j >= 0)
+                    delta[j] += sj * h;
+                error.tangentInputSpace().integrate(z, delta, y);
+                error.evaluate(y, value);
+                return w.dot(value);
+            };
+            const double f0 = f(-1, 0, -1, 0);
+            for (int i = 0; i < nt; ++i)
+            {
+                numerical(i, i) =
+                    (f(i, 1, -1, 0) - 2 * f0 + f(i, -1, -1, 0)) / (h * h);
+                for (int j = 0; j < i; ++j)
+                {
+                    numerical(i, j) = numerical(j, i) =
+                        (f(i, 1, j, 1) - f(i, 1, j, -1) - f(i, -1, j, 1) +
+                         f(i, -1, j, -1)) /
+                        (4 * h * h);
+                }
+            }
+            EXPECT_LT((hess - numerical).norm(), 2e-6 * (1 + numerical.norm()))
+                << "angle " << angle << "\n"
+                << (hess - numerical).cwiseAbs().maxCoeff();
+            EXPECT_GT(hess.norm(), .1);
+        }
+    }
+}
+
 TEST(FrameKinematics, PoseErrorConfigurationAndTargetDerivativesZeroAndNearPi)
 {
     Robot robot;
